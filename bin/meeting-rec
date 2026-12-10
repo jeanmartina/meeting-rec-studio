@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""MeetingRec — Zero-friction PipeWire dual-channel meeting recorder & transcriber CLI.
+
+Captures:
+  - Left channel  (L): Current default microphone (@DEFAULT_AUDIO_SOURCE@) -> Você
+  - Right channel (R): Current default output monitor (stream.capture.sink=true) -> Participantes
+
+Automatically follows PipeWire/WirePlumber default device switches (Bluetooth, USB mic,
+laptop speakers) even mid-meeting, saves discrete stereo audio in ~/Downloads/Transcripts,
+and automatically transcribes with multilingual detection (PT/EN/ES/IT) upon stopping.
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+import contextlib
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+SHARE_DIR = Path.home() / ".local" / "share" / "meeting-rec"
+sys.path.insert(0, str(SHARE_DIR))
+import config_utils as cu  # noqa: E402
+
+CHUNK_MS = 20
+
+
+def _log(msg: str) -> None:
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        cu.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with cu.LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] [recorder] {msg}\n")
+    except Exception:
+        pass
+
+
+def _ffmpeg_codec_args(fmt: str) -> tuple[str, list[str]]:
+    fmt_clean = fmt.lower().strip()
+    if fmt_clean == "ogg":
+        return ".ogg", ["-c:a", "libopus", "-b:a", "96k", "-application", "audio"]
+    if fmt_clean == "flac":
+        return ".flac", ["-c:a", "flac", "-compression_level", "5"]
+    # Default: MP3 128k discrete stereo (-joint_stereo 0 guarantees zero L/R crosstalk)
+    return ".mp3", ["-c:a", "libmp3lame", "-b:a", "128k", "-joint_stereo", "0"]
+
+
+class _StreamBuffer:
+    """Thread-safe bounded byte buffer fed asynchronously by a pw-record stdout pipe."""
+
+    def __init__(self, stream: Any, max_bytes: int, name: str) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._name = name
+        self._buf = bytearray()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._thread = threading.Thread(target=self._reader_loop, name=f"reader-{name}", daemon=True)
+        self._thread.start()
+
+    def _reader_loop(self) -> None:
+        try:
+            while True:
+                chunk = self._stream.read(4096)
+                if not chunk:
+                    break
+                with self._lock:
+                    self._buf.extend(chunk)
+                    if len(self._buf) > self._max_bytes:
+                        # Drop oldest excess to prevent drift after Bluetooth reconnect/burst
+                        excess = len(self._buf) - self._max_bytes
+                        excess -= excess % 2  # keep 16-bit sample alignment
+                        del self._buf[:excess]
+        except Exception as exc:
+            _log(f"Reader {self._name} exited: {exc}")
+        finally:
+            self._closed = True
+
+    def take(self, nbytes: int) -> bytes:
+        with self._lock:
+            if len(self._buf) >= nbytes:
+                out = bytes(self._buf[:nbytes])
+                del self._buf[:nbytes]
+                return out
+            # Pad missing samples with silence so idle/SUSPENDED PipeWire sinks never stall
+            if self._buf:
+                avail = len(self._buf) - (len(self._buf) % 2)
+                if avail > 0:
+                    out = bytes(self._buf[:avail]) + b"\x00" * (nbytes - avail)
+                    del self._buf[:avail]
+                    return out
+        return b"\x00" * nbytes
+
+
+def _stream_levels(samples: array.array) -> tuple[float, int]:
+    # Use RMS for sustained sound and let short peaks register on the meter.
+    peak = max(max(samples), -min(samples))
+    rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples))
+    amplitude = max(rms, peak * 0.30) / 32768.0
+    dbfs = 20 * math.log10(max(amplitude, 0.00001))
+    return max(0.0, min(1.0, (dbfs + 60.0) / 60.0)), peak
+
+
+def _monitor_mute(stop: threading.Event, muted: threading.Event) -> None:
+    while not stop.is_set():
+        try:
+            result = subprocess.run(
+                ["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"],
+                capture_output=True, text=True, timeout=1, check=True,
+            )
+            if "[MUTED]" in result.stdout:
+                muted.set()
+            else:
+                muted.clear()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        stop.wait(1)
+
+
+def _end_capture(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def _run_daemon(audio_path: Path, fmt: str, sample_rate: int, no_transcribe: bool, mode: str) -> int:
+    try:
+        with cu.state_lock("recorder", blocking=False):
+            if cu.read_json_if_alive(cu.ACTIVE_PATH):
+                return 1
+            cu.LEVELS_PATH.unlink(missing_ok=True)
+            try:
+                return _capture(audio_path, fmt, sample_rate, no_transcribe, mode)
+            finally:
+                cu.LEVELS_PATH.unlink(missing_ok=True)
+                cu.ACTIVE_PATH.unlink(missing_ok=True)
+    except BlockingIOError:
+        _log("Outra gravação já está ativa")
+        return 1
+
+
+def _capture(audio_path: Path, fmt: str, sample_rate: int, no_transcribe: bool, mode: str) -> int:
+    devices = cu.get_default_audio_devices()
+    started_at = datetime.now()
+    started_epoch = time.time()
+    started_mono = time.monotonic()
+    stop_event = threading.Event()
+    muted = threading.Event()
+
+    def handle_stop(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
+
+    _, codec_args = _ffmpeg_codec_args(fmt)
+    samples_per_chunk = int(sample_rate * CHUNK_MS / 1000)
+    bytes_per_chunk = samples_per_chunk * 2
+    max_buf_bytes = bytes_per_chunk * 12
+    is_note = mode == "note"
+    capture_cmd = [
+        "pw-record", "--target", "auto", "--rate", str(sample_rate),
+        "--channels", "1", "--format", "s16", "--latency", "20ms", "-P",
+    ]
+    capture_properties = ['{ stream.capture.sink=false media.name="MeetingRec Mic" node.dont-reconnect=false }']
+    if not is_note:
+        capture_properties.append(
+            '{ stream.capture.sink=true media.name="MeetingRec System" node.dont-reconnect=false }'
+        )
+
+    ffmpeg_cmd = [
+        "ffmpeg", "-n", "-v", "error", "-f", "s16le", "-ar", str(sample_rate),
+        "-ac", "1" if is_note else "2", "-i", "pipe:0", *codec_args, str(audio_path),
+    ]
+    if audio_path.exists():
+        _log(f"Arquivo de áudio já existe: {audio_path}")
+        return 1
+
+    _log(f"Starting {mode} recording -> {audio_path}")
+    with contextlib.ExitStack() as cleanup, tempfile.TemporaryFile() as encoder_errors:
+        capture_processes = []
+        buffers = []
+        for name, properties in zip(("mic", "sys"), capture_properties):
+            proc = subprocess.Popen(
+                [*capture_cmd, properties, "-"], stdout=subprocess.PIPE, bufsize=0
+            )
+            cleanup.callback(_end_capture, proc)
+            capture_processes.append(proc)
+            buffers.append(_StreamBuffer(proc.stdout, max_buf_bytes, name))
+        ff_proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=encoder_errors)
+        cleanup.callback(_end_capture, ff_proc)
+
+        cu.write_json_atomic(cu.ACTIVE_PATH, {
+            "pid": os.getpid(), "audio_path": str(audio_path), "format": fmt, "mode": mode,
+            "sample_rate": sample_rate, "started_at": started_at.isoformat(timespec="seconds"),
+            "started_epoch": started_epoch, "devices": devices,
+        })
+
+        def notify_async(*args, **kwargs):
+            threading.Thread(target=cu.notify, args=args, kwargs=kwargs, daemon=True).start()
+
+        ports = f"Mic: {devices['source_label']}"
+        if not is_note:
+            ports += f"\nSaída: {devices['sink_label']}"
+        shortcut = "Ctrl+Alt+N" if is_note else "Ctrl+Alt+R"
+        notify_async(
+            "Nota Rápida iniciada" if is_note else "Gravação de reunião iniciada",
+            f"{ports}\n{shortcut} para encerrar", icon="media-record",
+        )
+        threading.Thread(target=_monitor_mute, args=(stop_event, muted), daemon=True).start()
+
+        mute_warn_sec = float(cu.load_config().get("mute_warning_seconds", 6.0))
+        mic_peak = 0
+        warned = False
+        stereo = array.array("h", [0] * (samples_per_chunk * 2)) if not is_note else None
+        tick = stream_start = time.monotonic()
+        next_levels = tick
+        mic_meter = sys_meter = 0.0
+        finished_at = tick
+
+        try:
+            while not stop_event.is_set():
+                if stop_event.wait(max(0.0, tick - time.monotonic())):
+                    break
+                now = time.monotonic()
+                if now - tick > 0.25:
+                    tick = now
+                tick += CHUNK_MS / 1000
+                if capture_processes[0].poll() is not None:
+                    raise RuntimeError("O fluxo do microfone foi encerrado pelo PipeWire.")
+
+                mic_bytes = buffers[0].take(bytes_per_chunk)
+                left = array.array("h", mic_bytes)
+                mic_level, peak = _stream_levels(left)
+                mic_peak = max(mic_peak, peak)
+                mic_meter = max(mic_level, mic_meter * 0.87)
+                packet = mic_bytes
+                if stereo is not None:
+                    right = array.array("h", buffers[1].take(bytes_per_chunk))
+                    sys_level, _ = _stream_levels(right)
+                    sys_meter = max(sys_level, sys_meter * 0.87)
+                    stereo[0::2] = left
+                    stereo[1::2] = right
+                    packet = stereo.tobytes()
+
+                silence_warning = now - stream_start >= mute_warn_sec and mic_peak < 120
+                mic_warning = bool(muted.is_set() or silence_warning)
+                if mic_warning and not warned:
+                    warned = True
+                    notify_async(
+                        "Atenção ao microfone",
+                        f"Sem sinal em {devices['source_label']}. Verifique se o microfone está mudo.",
+                        icon="microphone-sensitivity-muted",
+                    )
+
+                if now >= next_levels:
+                    cu.write_json_atomic(cu.LEVELS_PATH, {
+                        "ts": time.time(), "mode": mode, "mic_level": round(mic_meter, 4),
+                        "sys_level": round(sys_meter, 4), "mic_muted_warning": mic_warning,
+                    })
+                    next_levels = now + 0.095
+                ff_proc.stdin.write(packet)
+        except BrokenPipeError:
+            _log("ffmpeg stdin closed unexpectedly")
+        finally:
+            finished_at = time.monotonic()
+            stop_event.set()
+            try:
+                ff_proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                ff_proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                ff_proc.kill()
+                ff_proc.wait()
+            encoder_errors.seek(0)
+            ff_stderr = encoder_errors.read().decode("utf-8", errors="replace").strip()
+            if ff_stderr:
+                _log(f"ffmpeg stderr: {ff_stderr}")
+
+    if ff_proc.returncode or not audio_path.is_file():
+        cu.notify("Erro na gravação", "O áudio não pôde ser salvo.", icon="dialog-error")
+        return 1
+
+    elapsed = finished_at - stream_start
+    mins, secs = divmod(int(round(elapsed)), 60)
+    size_kb = audio_path.stat().st_size / 1024.0
+    record_entry = {
+        "event": "recorded", "audio_path": str(audio_path), "mode": mode,
+        "duration_seconds": round(elapsed, 2), "size_kb": round(size_kb, 1),
+        "started_at": started_at.isoformat(timespec="seconds"),
+        "stopped_at": datetime.now().isoformat(timespec="seconds"), "devices": devices,
+    }
+    cu.append_history(record_entry)
+    _log(f"Recording saved: {audio_path.name} ({mins:02d}:{secs:02d}, {size_kb:.1f} KB)")
+
+    cfg = cu.load_config()
+    should_transcribe = not no_transcribe and bool(cfg["auto_transcribe"]) and size_kb >= 1.0
+    if should_transcribe:
+        result = _spawn_transcription(audio_path, metadata=record_entry, dual_channel=not is_note)
+        cu.notify(
+            f"Gravação encerrada ({mins:02d}:{secs:02d})",
+            f"Salva em {audio_path.name}\nIniciando transcrição automática ({cfg['whisper_model']})…",
+            icon="audio-x-generic",
+        )
+        return result
+
+    cu.notify(f"Gravação salva ({mins:02d}:{secs:02d})", str(audio_path), icon="audio-x-generic")
+    return 0
+
+
+def _spawn_transcription(
+    audio_path: Path,
+    *,
+    metadata: dict[str, Any] | None = None,
+    dual_channel: bool | None = None,
+    model: str | None = None,
+    output_dir: Path | None = None,
+    wait: bool = False,
+) -> int:
+    worker = SHARE_DIR / "transcribe_worker.py"
+    py_exe = cu.VENV_PYTHON if cu.VENV_PYTHON.exists() else Path(sys.executable)
+    cmd = [str(py_exe), str(worker), str(audio_path)]
+    if dual_channel is True:
+        cmd.append("--dual-channel")
+    elif dual_channel is False:
+        cmd.append("--mono")
+    if metadata:
+        cmd += ["--meta-json", json.dumps(metadata, ensure_ascii=False)]
+    if model:
+        cmd += ["--model", model]
+    if output_dir:
+        cmd += ["--output-dir", str(output_dir)]
+
+    if wait:
+        res = subprocess.run(cmd, check=False)
+        return res.returncode
+
+    cu.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with cu.LOG_PATH.open("a", encoding="utf-8") as log_fh:
+        subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=log_fh,
+            start_new_session=True,
+        )
+    return 0
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    cu.ensure_dirs()
+    active = cu.read_json_if_alive(cu.ACTIVE_PATH)
+    if active:
+        print(f"Já existe uma gravação ativa (PID {active['pid']}): {active['audio_path']}")
+        return 1
+
+    cfg = cu.load_config()
+    fmt = args.format or str(cfg.get("format") or "mp3")
+    sample_rate = 48000 if args.mic_only else int(cfg.get("sample_rate") or 48000)
+    ext, _ = _ffmpeg_codec_args(fmt)
+
+    out_dir = Path(cfg["output_dir"]).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    label = cu.sanitize_label(args.name or "")
+    stem = f"{stamp}_{label}" if label else stamp
+    candidate = stem
+    index = 2
+    while any((out_dir / (candidate + suffix)).exists() for suffix in (ext, ".md", ".txt")):
+        candidate = f"{stem}_{index}"
+        index += 1
+    audio_path = out_dir / (candidate + ext)
+
+    daemon_cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "_daemon",
+        "--audio-path",
+        str(audio_path),
+        "--format",
+        fmt,
+        "--sample-rate",
+        str(sample_rate),
+        "--mode",
+        "note" if args.mic_only else "meeting",
+    ]
+    if args.no_transcribe:
+        daemon_cmd.append("--no-transcribe")
+
+    with cu.LOG_PATH.open("a", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(
+            daemon_cmd, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=log_fh,
+            start_new_session=True,
+        )
+
+    # Wait briefly for active.json to confirm clean startup
+    for _ in range(200):
+        time.sleep(0.05)
+        state = cu.read_json_if_alive(cu.ACTIVE_PATH)
+        if state and state["pid"] == proc.pid:
+            print(f"Gravação iniciada (PID {proc.pid}): {audio_path}")
+            return 0
+        if proc.poll() is not None:
+            print(f"Falha ao iniciar gravação (código {proc.returncode}). Veja {cu.LOG_PATH}", file=sys.stderr)
+            return 1
+    proc.terminate()
+    print(f"A gravação não confirmou o início. Veja {cu.LOG_PATH}", file=sys.stderr)
+    return 1
+
+
+def cmd_stop(_args: argparse.Namespace) -> int:
+    active = cu.read_json_if_alive(cu.ACTIVE_PATH)
+    if not active:
+        print("Nenhuma gravação ativa.")
+        return 1
+    pid = int(active["pid"])
+    audio_path = active.get("audio_path", "")
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as exc:
+        print(f"Erro ao encerrar PID {pid}: {exc}", file=sys.stderr)
+        return 1
+
+    for _ in range(160):
+        time.sleep(0.1)
+        state = cu.read_json_if_alive(cu.ACTIVE_PATH)
+        if not state or state["pid"] != pid:
+            print(f"Gravação encerrada: {audio_path}")
+            return 0
+    print(f"Sinal enviado ao PID {pid}, ainda finalizando...", file=sys.stderr)
+    return 0
+
+
+def cmd_toggle(args: argparse.Namespace) -> int:
+    if cu.read_json_if_alive(cu.ACTIVE_PATH):
+        return cmd_stop(args)
+    return cmd_start(args)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    active = cu.read_json_if_alive(cu.ACTIVE_PATH)
+    transcribing = cu.read_json_if_alive(cu.TRANSCRIBING_PATH)
+    devices = cu.get_default_audio_devices()
+    cfg = cu.load_config()
+    latest_md = cu.get_latest_transcript()
+
+    elapsed = 0
+    if active and active.get("started_epoch"):
+        elapsed = max(0, int(time.time() - float(active["started_epoch"])))
+
+    payload = {
+        "recording": bool(active),
+        "elapsed_seconds": elapsed,
+        "active": active,
+        "transcribing": bool(transcribing),
+        "transcribing_job": transcribing,
+        "devices": devices,
+        "output_dir": cfg["output_dir"],
+        "format": cfg["format"],
+        "whisper_model": cfg["whisper_model"],
+        "auto_transcribe": cfg["auto_transcribe"],
+        "keep_audio": cfg["keep_audio"],
+        "copy_note_to_clipboard": cfg["copy_note_to_clipboard"],
+        "latest_transcript": str(latest_md) if latest_md else None,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        if active:
+            m, s = divmod(elapsed, 60)
+            print(f"GRAVANDO ({m:02d}:{s:02d}) -> {active['audio_path']}")
+        elif transcribing:
+            print(f"TRANSCREVENDO -> {transcribing['audio_path']} ({transcribing['model']})")
+        else:
+            print("Inativo")
+        print(f"Mic padrão:   {devices['source_label']}")
+        print(f"Saída padrão: {devices['sink_label']}")
+        print(f"Pasta:        {cfg['output_dir']}")
+    return 0
+
+
+def cmd_transcribe(args: argparse.Namespace) -> int:
+    audio_path = Path(args.audio_file).expanduser().resolve()
+    if not audio_path.is_file():
+        print(f"Arquivo não encontrado: {audio_path}", file=sys.stderr)
+        return 1
+    dual: bool | None = None
+    if args.mono:
+        dual = False
+    elif args.dual_channel:
+        dual = True
+    active = cu.read_json_if_alive(cu.ACTIVE_PATH)
+    if active and Path(active["audio_path"]).resolve() == audio_path:
+        print("Encerre a gravação antes de transcrever.", file=sys.stderr)
+        return 1
+    return _spawn_transcription(
+        audio_path, metadata=cu.recording_history().get(audio_path), dual_channel=dual,
+        model=args.model, output_dir=args.output_dir, wait=not args.background,
+    )
+
+
+def cmd_devices(_args: argparse.Namespace) -> int:
+    d = cu.get_default_audio_devices()
+    print(json.dumps(d, ensure_ascii=False, indent=2))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="meeting-rec", description="PipeWire dual-channel meeting recorder")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_start = sub.add_parser("start", help="Iniciar gravação (L=Mic, R=Sistema)")
+    p_start.add_argument("--name", "-n", default=None, help="Rótulo opcional para o arquivo")
+    p_start.add_argument("--format", "-f", choices=["mp3", "ogg", "flac"], default=None)
+    p_start.add_argument("--no-transcribe", action="store_true", help="Não transcrever ao parar")
+    p_start.add_argument("--mic-only", action="store_true", help="Gravar apenas o microfone")
+    p_start.set_defaults(func=cmd_start)
+
+    p_stop = sub.add_parser("stop", help="Encerrar gravação ativa")
+    p_stop.set_defaults(func=cmd_stop)
+
+    for command, is_note in (("toggle", False), ("note-toggle", True)):
+        help_text = "Alternar Nota Rápida" if is_note else "Alternar gravação de reunião"
+        toggle = sub.add_parser(command, help=help_text)
+        toggle.add_argument("--name", "-n", default=None)
+        toggle.add_argument("--format", "-f", choices=["mp3", "ogg", "flac"], default=None)
+        toggle.add_argument("--no-transcribe", action="store_true")
+        toggle.set_defaults(func=cmd_toggle, mic_only=is_note)
+
+    p_status = sub.add_parser("status", help="Exibir estado atual")
+    p_status.add_argument("--json", action="store_true")
+    p_status.set_defaults(func=cmd_status)
+
+    p_tr = sub.add_parser("transcribe", help="Transcrever um arquivo de áudio existente")
+    p_tr.add_argument("audio_file", help="Caminho do arquivo de áudio")
+    channels = p_tr.add_mutually_exclusive_group()
+    channels.add_argument("--mono", action="store_true")
+    channels.add_argument("--dual-channel", action="store_true")
+    p_tr.add_argument("--model", choices=["turbo", "medium", "small"])
+    p_tr.add_argument("--output-dir", type=Path)
+    p_tr.add_argument("--background", "-b", action="store_true")
+    p_tr.set_defaults(func=cmd_transcribe)
+
+    p_dev = sub.add_parser("devices", help="Listar dispositivos padrão PipeWire")
+    p_dev.set_defaults(func=cmd_devices)
+
+    p_daemon = sub.add_parser("_daemon")
+    p_daemon.add_argument("--audio-path", required=True, type=Path)
+    p_daemon.add_argument("--format", required=True)
+    p_daemon.add_argument("--sample-rate", required=True, type=int)
+    p_daemon.add_argument("--no-transcribe", action="store_true")
+    p_daemon.add_argument("--mode", choices=["meeting", "note"], default="meeting")
+    p_daemon.set_defaults(
+        func=lambda a: _run_daemon(a.audio_path, a.format, a.sample_rate, a.no_transcribe, a.mode)
+    )
+
+    args = parser.parse_args()
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

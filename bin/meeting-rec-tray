@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Native MATE panel AppIndicator tray applet for MeetingRec."""
+
+from __future__ import annotations
+
+import fcntl
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+try:
+    gi.require_version("AyatanaAppIndicator3", "0.1")
+    from gi.repository import AyatanaAppIndicator3 as AppIndicator  # type: ignore[import-untyped]
+except ValueError:
+    gi.require_version("AppIndicator3", "0.1")
+    from gi.repository import AppIndicator3 as AppIndicator  # type: ignore[import-untyped]
+
+from gi.repository import GLib, Gtk  # type: ignore[import-untyped]
+
+SHARE_DIR = Path.home() / ".local" / "share" / "meeting-rec"
+BIN_REC = Path.home() / ".local" / "bin" / "meeting-rec"
+BIN_UI = BIN_REC.with_name("meeting-rec-ui")
+sys.path.insert(0, str(SHARE_DIR))
+import config_utils as cu  # noqa: E402
+
+
+def launch(*command: str) -> None:
+    # Desktop apps and recordings must survive a tray service restart.
+    subprocess.Popen(
+        ["systemd-run", "--user", "--scope", "--quiet", "--", *command],
+        start_new_session=True,
+    )
+
+
+class MeetingRecTray:
+    def __init__(self) -> None:
+        cu.ensure_dirs()
+        self.cfg = cu.load_config()
+        self._devices = cu.get_default_audio_devices()
+        self._last_device_refresh = time.monotonic()
+        self._updating_checks = False
+
+        self.indicator = AppIndicator.Indicator.new(
+            "meeting-rec-tray",
+            "audio-input-microphone",
+            AppIndicator.IndicatorCategory.APPLICATION_STATUS,
+        )
+        self.indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+        self.indicator.set_title("MeetingRec")
+
+        self.menu = Gtk.Menu()
+
+        open_ui = Gtk.MenuItem(label="🖥️ Abrir Painel Visual")
+        open_ui.connect("activate", lambda _: launch(str(BIN_UI)))
+        self.menu.append(open_ui)
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        self.item_toggle = Gtk.MenuItem(label="🔴 Gravar Reunião  [Ctrl+Alt+R]")
+        self.item_toggle.connect("activate", self._on_toggle)
+        self.menu.append(self.item_toggle)
+
+        self.item_note = Gtk.MenuItem(label="🎙️ Nota Rápida (Só Mic)  [Ctrl+Alt+N]")
+        self.item_note.connect("activate", lambda _: launch(str(BIN_REC), "note-toggle"))
+        self.menu.append(self.item_note)
+
+        self.item_start_named = Gtk.MenuItem(label="✏️ Iniciar Gravação com Título...")
+        self.item_start_named.connect("activate", self._on_start_named)
+        self.menu.append(self.item_start_named)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        # Active PipeWire default devices (read-only status)
+        self.item_mic = Gtk.MenuItem(label="")
+        self.item_mic.set_sensitive(False)
+        self.menu.append(self.item_mic)
+
+        self.item_sink = Gtk.MenuItem(label="")
+        self.item_sink.set_sensitive(False)
+        self.menu.append(self.item_sink)
+
+        self.item_transcribe_status = Gtk.MenuItem(label="")
+        self.item_transcribe_status.set_sensitive(False)
+        self.menu.append(self.item_transcribe_status)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        # Quick access
+        self.item_open_folder = Gtk.MenuItem(label="📂 Abrir pasta Transcripts")
+        self.item_open_folder.connect("activate", self._on_open_folder)
+        self.menu.append(self.item_open_folder)
+
+        self.item_open_latest = Gtk.MenuItem(label="📄 Abrir última transcrição")
+        self.item_open_latest.connect("activate", self._on_open_latest)
+        self.menu.append(self.item_open_latest)
+
+        self.item_transcribe_file = Gtk.MenuItem(label="📝 Transcrever arquivo existente...")
+        self.item_transcribe_file.connect("activate", self._on_transcribe_file)
+        self.menu.append(self.item_transcribe_file)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        # Preferences submenu
+        prefs_item = Gtk.MenuItem(label="⚙️ Preferências")
+        prefs_menu = Gtk.Menu()
+        prefs_item.set_submenu(prefs_menu)
+
+        self.checks = {}
+        for key, label in (
+            ("auto_transcribe", "Transcrever automaticamente ao parar"),
+            ("keep_audio", "Manter áudio após transcrever"),
+            ("copy_note_to_clipboard", "Copiar nota rápida pro clipboard"),
+        ):
+            check = Gtk.CheckMenuItem(label=label)
+            check.set_active(bool(self.cfg[key]))
+            check.connect("toggled", self._on_toggle_pref, key)
+            self.checks[key] = check
+            prefs_menu.append(check)
+
+        prefs_menu.append(Gtk.SeparatorMenuItem())
+
+        # Audio format radio submenu
+        fmt_item = Gtk.MenuItem(label="Formato do áudio")
+        fmt_menu = Gtk.Menu()
+        fmt_item.set_submenu(fmt_menu)
+        self.fmt_radios: dict[str, Gtk.RadioMenuItem] = {}
+        group: Gtk.RadioMenuItem | None = None
+        for code, label in (
+            ("mp3", "MP3 128k — Estéreo Discreto (padrão)"),
+            ("ogg", "Opus 96k (.ogg)"),
+            ("flac", "FLAC (sem perda)"),
+        ):
+            radio = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
+            if group is None:
+                group = radio
+            radio.set_active(self.cfg.get("format", "mp3") == code)
+            radio.connect("toggled", self._on_select_format, code)
+            self.fmt_radios[code] = radio
+            fmt_menu.append(radio)
+        prefs_menu.append(fmt_item)
+
+        # Whisper model radio submenu
+        model_item = Gtk.MenuItem(label="Modelo de transcrição")
+        model_menu = Gtk.Menu()
+        model_item.set_submenu(model_menu)
+        self.model_radios: dict[str, Gtk.RadioMenuItem] = {}
+        mgroup: Gtk.RadioMenuItem | None = None
+        for code, label in (
+            ("turbo", "large-v3-turbo (Alta precisão PT/EN/ES/IT)"),
+            ("medium", "medium (Equilibrado)"),
+            ("small", "small (Ultrarrápido)"),
+        ):
+            radio = Gtk.RadioMenuItem.new_with_label_from_widget(mgroup, label)
+            if mgroup is None:
+                mgroup = radio
+            radio.set_active(self.cfg.get("whisper_model", "turbo") == code)
+            radio.connect("toggled", self._on_select_model, code)
+            self.model_radios[code] = radio
+            model_menu.append(radio)
+        prefs_menu.append(model_item)
+
+        self.menu.append(prefs_item)
+
+        item_sound = Gtk.MenuItem(label="🎛️ Controle de Som (MATE)")
+        item_sound.connect("activate", self._on_open_sound_settings)
+        self.menu.append(item_sound)
+
+        self.menu.append(Gtk.SeparatorMenuItem())
+
+        item_quit = Gtk.MenuItem(label="Sair")
+        item_quit.connect("activate", self._on_quit)
+        self.menu.append(item_quit)
+
+        self.menu.show_all()
+        self.indicator.set_menu(self.menu)
+
+        self._refresh()
+        GLib.timeout_add(1000, self._refresh)
+
+    def _refresh(self) -> bool:
+        active = cu.read_json_if_alive(cu.ACTIVE_PATH)
+        transcribing = cu.read_json_if_alive(cu.TRANSCRIBING_PATH)
+        self._sync_preferences()
+
+        now = time.monotonic()
+        if (now - self._last_device_refresh) >= 5.0:
+            self._devices = cu.get_default_audio_devices()
+            self._last_device_refresh = now
+
+        self.item_toggle.set_label("🔴 Gravar Reunião  [Ctrl+Alt+R]")
+        self.item_note.set_label("🎙️ Nota Rápida (Só Mic)  [Ctrl+Alt+N]")
+        is_note = bool(active and active.get("mode") == "note")
+        if active:
+            elapsed = max(0, int(time.time() - float(active.get("started_epoch", time.time()))))
+            h, rem = divmod(elapsed, 3600)
+            m, s = divmod(rem, 60)
+            timer = f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+            self.indicator.set_icon_full("media-record", "Gravando nota" if is_note else "Gravando reunião")
+            self.indicator.set_label(f" REC {timer}", " REC 00:00")
+            self.item_toggle.set_label(f"⏹ Parar Gravação ({timer})  [Ctrl+Alt+R]")
+            self.item_note.set_label(f"⏹ Parar {'Nota' if is_note else 'Gravação'} ({timer})  [Ctrl+Alt+N]")
+            self.item_start_named.set_sensitive(False)
+            devs = active.get("devices") or self._devices
+        elif transcribing:
+            self.indicator.set_icon_full("document-edit", "Transcrevendo gravação")
+            self.indicator.set_label(" Transcrevendo...", " Transcrevendo...")
+            self.item_start_named.set_sensitive(True)
+            devs = self._devices
+        else:
+            self.indicator.set_icon_full("audio-input-microphone", "MeetingRec pronto")
+            self.indicator.set_label("", "")
+            self.item_start_named.set_sensitive(True)
+            devs = self._devices
+
+        self.item_mic.set_label(f"🎙️ Mic (Esq): {devs.get('source_label', '?')}")
+        self.item_sink.set_label("🔊 Saída (Dir): Inativa na Nota Rápida" if is_note
+                                 else f"🔊 Saída (Dir): {devs.get('sink_label', '?')}")
+
+        if transcribing:
+            fname = Path(str(transcribing.get("audio_path", ""))).name
+            self.item_transcribe_status.set_label(
+                f"⏳ Transcrevendo: {fname} ({transcribing.get('model', 'turbo')})"
+            )
+            self.item_transcribe_status.show()
+        else:
+            self.item_transcribe_status.hide()
+
+        latest = cu.get_latest_transcript()
+        self.item_open_latest.set_sensitive(latest is not None)
+        if latest:
+            self.item_open_latest.set_label(f"📄 Abrir última: {latest.name}")
+        else:
+            self.item_open_latest.set_label("📄 Abrir última transcrição")
+
+        return True
+
+    def _on_toggle(self, _widget: Any) -> None:
+        launch(str(BIN_REC), "toggle")
+
+    def _on_start_named(self, _widget: Any) -> None:
+        def _ask_and_start() -> None:
+            try:
+                res = subprocess.run(
+                    [
+                        "zenity",
+                        "--entry",
+                        "--title=MeetingRec — Nova Gravação",
+                        "--text=Título da reunião (opcional):",
+                        "--entry-text=",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if res.returncode != 0:
+                    return
+                label = res.stdout.strip()
+                cmd = [str(BIN_REC), "start"]
+                if label:
+                    cmd += ["--name", label]
+                launch(*cmd)
+            except Exception as exc:
+                cu.notify("MeetingRec", f"Erro ao iniciar gravação: {exc}", urgency="critical")
+
+        import threading
+
+        threading.Thread(target=_ask_and_start, daemon=True).start()
+
+    def _on_open_folder(self, _widget: Any) -> None:
+        cfg = cu.load_config()
+        out_dir = Path(cfg["output_dir"]).expanduser()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        launch("xdg-open", str(out_dir))
+
+    def _on_open_latest(self, _widget: Any) -> None:
+        latest = cu.get_latest_transcript()
+        if latest and latest.exists():
+            launch("xdg-open", str(latest))
+
+    def _on_transcribe_file(self, _widget: Any) -> None:
+        def _pick_and_run() -> None:
+            cfg = cu.load_config()
+            start_dir = str(Path(cfg["output_dir"]).expanduser()) + "/"
+            res = subprocess.run(
+                [
+                    "zenity",
+                    "--file-selection",
+                    "--title=Selecionar áudio para transcrever",
+                    f"--filename={start_dir}",
+                    "--file-filter=Áudio | *.mp3 *.wav *.ogg *.opus *.flac *.m4a *.webm",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                chosen = res.stdout.strip()
+                cu.notify(
+                    "Transcrição iniciada",
+                    f"Processando {Path(chosen).name}...",
+                    icon="document-edit",
+                )
+                launch(str(BIN_REC), "transcribe", "--background", chosen)
+
+        import threading
+
+        threading.Thread(target=_pick_and_run, daemon=True).start()
+
+    def _sync_preferences(self) -> None:
+        cfg = cu.load_config()
+        if cfg == self.cfg:
+            return
+        self._updating_checks = True
+        try:
+            for key, check in self.checks.items():
+                check.set_active(bool(cfg[key]))
+            for key, group in (("format", self.fmt_radios), ("whisper_model", self.model_radios)):
+                if cfg[key] in group:
+                    group[cfg[key]].set_active(True)
+        finally:
+            self._updating_checks = False
+        self.cfg = cfg
+
+    def _on_toggle_pref(self, widget: Gtk.CheckMenuItem, key: str) -> None:
+        if not self._updating_checks:
+            cu.update_config({key: widget.get_active()})
+
+    def _on_select_format(self, widget: Gtk.RadioMenuItem, code: str) -> None:
+        if not self._updating_checks and widget.get_active():
+            cu.update_config({"format": code})
+
+    def _on_select_model(self, widget: Gtk.RadioMenuItem, code: str) -> None:
+        if not self._updating_checks and widget.get_active():
+            cu.update_config({"whisper_model": code})
+
+    def _on_open_sound_settings(self, _widget: Any) -> None:
+        launch("mate-volume-control")
+
+    def _on_quit(self, _widget: Any) -> None:
+        Gtk.main_quit()
+
+
+def main() -> int:
+    cu.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = cu.STATE_DIR / "tray.lock"
+    lock_fh = lock_path.open("w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0  # Already running
+
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    MeetingRecTray()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

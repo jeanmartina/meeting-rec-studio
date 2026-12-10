@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=MeetingRec Studio
+Comment=Record meetings and voice notes with local multilingual transcription
+Exec=__BIN_DIR__/meeting-rec-ui
+Icon=audio-input-microphone
+Terminal=false
+Categories=AudioVideo;Audio;Recorder;
+StartupNotify=true

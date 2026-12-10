@@ -1,0 +1,13 @@
+[Unit]
+Description=MeetingRec Studio panel indicator
+After=dbus.socket
+
+[Service]
+Type=simple
+ExecCondition=/usr/bin/test -n ${DISPLAY}
+ExecStart=__BIN_DIR__/meeting-rec-tray
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=default.target

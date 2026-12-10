@@ -1,0 +1,772 @@
+#!/usr/bin/python3
+"""MeetingRec Studio, a native recording and transcript library for MATE."""
+
+from __future__ import annotations
+
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+SHARE_DIR = Path.home() / ".local/share/meeting-rec"
+RECORDER = str(Path.home() / ".local/bin/meeting-rec")
+sys.path.insert(0, str(SHARE_DIR))
+
+import config_utils as cu
+from studio_library import AUDIO_SUFFIXES, METADATA, Recording, duration_label, read_library, rename_recording, search_key
+
+CSS = b"""
+window.studio { background: #f8f6f0; color: #233630; }
+.studio headerbar { background: #fcfaf5; color: #233630; }
+.studio headerbar .title { color: #233630; }
+.studio headerbar button, .studio .actions button {
+    background: #f6f4eb; color: #263b33; border-color: #cbd4c8; box-shadow: none; text-shadow: none;
+}
+.studio headerbar button:hover, .studio .actions button:hover { background: #e2ebde; }
+.studio headerbar button.titlebutton { background: transparent; border-color: transparent; }
+.studio headerbar button.titlebutton:hover { background: #e2ebde; }
+.studio .actions button:disabled { background: #efeee7; color: #65746d; }
+.studio .controls { background: #1b332d; color: #f6f6ea; padding: 15px 20px; }
+.studio .controls entry { background: #29453c; color: #f8f6ed; border-color: #557269; }
+.studio .controls entry placeholder { color: #cedcd0; }
+.studio .timer { font-family: monospace; font-size: 24pt; font-weight: bold; color: #f2f3df; }
+.studio .timer.recording { color: #ffac9b; }
+.studio .port-name { color: #cbdbcb; font-size: 9pt; }
+.studio .meter trough { min-height: 6px; background: #3b5148; border: none; }
+.studio .meter progress { min-height: 6px; background: #a5d294; border: none; }
+.studio .warning { color: #ffb6a4; font-weight: bold; }
+.studio .record-button { background: #f19b89; color: #371e19; font-weight: bold; border-color: #f19b89; }
+.studio .record-button:hover { background: #ffc0ad; }
+.studio .record-button:disabled { background: #594944; color: #e0cbc3; border-color: #594944; }
+.studio .note-button { background: #dae9cf; color: #263e2d; font-weight: bold; border-color: #dae9cf; }
+.studio .note-button:hover { background: #edf4df; }
+.studio .note-button:disabled { background: #405348; color: #c7d3ca; border-color: #405348; }
+.studio .library { background: #eeeee5; }
+.studio .library entry { background: #fdfbf7; color: #263b33; border-color: #bac9ba; }
+.studio .library entry placeholder { color: #52695f; }
+.studio .library list { background: transparent; }
+.studio .library row { border-bottom: 1px solid #dde1d6; }
+.studio .library row:hover { background: #e1e8d9; }
+.studio .library row:selected { background: #cddfc5; color: #173726; }
+.studio .section-title { font-weight: bold; font-size: 13pt; }
+.studio .row-title { font-weight: bold; }
+.studio .library .row-title { color: #263b33; }
+.studio .library row:selected .row-title { color: #173726; }
+.studio .subtle { color: #4f645b; font-size: 9pt; }
+.studio .transcript text { background: #fdfbf7; color: #263b33; }
+.studio .transcript { background: #fdfbf7; }
+.studio paned > separator { background: #dce0d5; }
+"""
+SPEECH = re.compile(r"^(\[\d{2}(?::\d{2}){1,2}\])(?: (Você|Participantes):)?\s*(.*)$")
+PREFS = (
+    ("auto_transcribe", "Transcrever automaticamente ao parar"),
+    ("keep_audio", "Manter áudio após transcrever"),
+    ("copy_note_to_clipboard", "Copiar nota rápida pro clipboard"),
+)
+FORMATS = (("mp3", "MP3"), ("ogg", "OGG / Opus"), ("flac", "FLAC"))
+MODELS = (("turbo", "Turbo"), ("medium", "Medium"), ("small", "Small"))
+
+
+def label(text: str = "", style: str | None = None, *, ellipsize: bool = True) -> Gtk.Label:
+    widget = Gtk.Label(label=text, xalign=0)
+    if ellipsize:
+        widget.set_ellipsize(Pango.EllipsizeMode.END)
+    if style:
+        widget.get_style_context().add_class(style)
+    return widget
+
+
+def button(text: str, icon: str, callback, style: str | None = None) -> Gtk.Button:
+    widget = Gtk.Button(label=text, image=Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
+    widget.set_always_show_image(True)
+    widget.connect("clicked", callback)
+    if style:
+        widget.get_style_context().add_class(style)
+    return widget
+
+
+def combo(options: tuple, selected: str) -> Gtk.ComboBoxText:
+    widget = Gtk.ComboBoxText()
+    for value, name in options:
+        widget.append(value, name)
+    if not widget.set_active_id(selected):
+        widget.set_active(0)
+    return widget
+
+
+class StudioWindow(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application) -> None:
+        super().__init__(application=app, title="MeetingRec Studio")
+        self.set_default_size(1100, 700)
+        self.set_icon_name("audio-input-microphone")
+        self.get_style_context().add_class("studio")
+
+        self.records: list[Recording] = []
+        self.selected: Recording | None = None
+        self.preferred_stem: str | None = None
+        self.query: list[str] = []
+        self.directory: Path | None = None
+        self.library_monitor = None
+        self.pending_scan = False
+        self.scanning = False
+        self.scan_source = 0
+        self.closed = False
+        self.action_running = False
+        self.capture_command = False
+        self.feedback_source = 0
+        self.active = None
+        self.job = None
+        self.mode = ""
+        self.devices = {"source_label": "Microfone padrão", "sink_label": "Saída padrão"}
+        self.checking_devices = False
+        self.connect("destroy", self._shutdown)
+
+        header = Gtk.HeaderBar(title="MeetingRec Studio", show_close_button=True)
+        header.pack_end(button("Preferências", "preferences-system-symbolic", self._preferences))
+        header.pack_end(button("Som", "multimedia-volume-control", lambda _: self._launch("mate-volume-control")))
+        self.set_titlebar(header)
+
+        layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(layout)
+        self._build_controls(layout)
+        self.split = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        layout.pack_start(self.split, True, True, 0)
+        self._build_library()
+        self._build_viewer()
+        self.split.set_position(308)
+
+        self.state_monitor = self._monitor(cu.STATE_DIR)
+        self.show_all()
+        self._show_record(None)
+        self._queue_scan()
+        self._refresh_devices()
+        self._refresh_capture()
+        self.timers = [
+            GLib.timeout_add(65, self._refresh_capture),
+            GLib.timeout_add_seconds(5, self._refresh_devices),
+        ]
+
+    def _build_controls(self, parent: Gtk.Box) -> None:
+        controls = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        controls.get_style_context().add_class("controls")
+        parent.pack_start(controls, False, False, 0)
+        top = Gtk.Box(spacing=10)
+        controls.pack_start(top, False, False, 0)
+
+        self.meeting_button = button(
+            "Gravar Reunião (Mic + Sistema)", "media-record-symbolic",
+            lambda _: self._toggle_record("meeting"), "record-button",
+        )
+        self.note_button = button(
+            "Nota Rápida (Só Mic)", "audio-input-microphone-symbolic",
+            lambda _: self._toggle_record("note"), "note-button",
+        )
+        top.pack_start(self.meeting_button, False, False, 0)
+        top.pack_start(self.note_button, False, False, 0)
+        self.title_entry = Gtk.Entry(placeholder_text="Título (opcional)")
+        self.title_entry.get_accessible().set_name("Título da gravação")
+        top.pack_start(self.title_entry, True, True, 0)
+        self.timer = label("00:00", "timer")
+        self.timer.set_width_chars(5)
+        self.timer.set_xalign(1)
+        top.pack_end(self.timer, False, False, 0)
+
+        meters = Gtk.Box(spacing=20, homogeneous=True)
+        controls.pack_start(meters, False, False, 0)
+        self.mic = self._make_meter(meters, "Mic (Esq)")
+        self.sink = self._make_meter(meters, "Saída (Dir)")
+        self.level_values = [0.0, 0.0]
+
+    def _make_meter(self, parent: Gtk.Box, port: str) -> tuple[Gtk.Box, Gtk.Label, Gtk.ProgressBar]:
+        row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        name = label(port, "port-name")
+        progress = Gtk.ProgressBar()
+        progress.get_style_context().add_class("meter")
+        progress.get_accessible().set_name(port)
+        row.pack_start(name, False, False, 0)
+        row.pack_start(progress, False, False, 0)
+        parent.pack_start(row, True, True, 0)
+        return row, name, progress
+
+    def _build_library(self) -> None:
+        pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        pane.set_size_request(244, -1)
+        pane.get_style_context().add_class("library")
+        self.split.pack1(pane, resize=False, shrink=False)
+
+        header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin=12)
+        header.pack_start(label("Biblioteca", "section-title"), False, False, 0)
+        self.search = Gtk.SearchEntry(placeholder_text="Buscar título ou texto…")
+        self.search.connect("changed", self._search_changed)
+        header.pack_start(self.search, False, False, 0)
+        pane.pack_start(header, False, False, 0)
+
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.listbox.set_filter_func(self._matches)
+        self.listbox.connect("row-selected", self._item_selected)
+        self.library_empty = label("", "subtle")
+        self.library_empty.set_margin_start(12)
+        self.listbox.set_placeholder(self.library_empty)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.add(self.listbox)
+        pane.pack_start(scroll, True, True, 0)
+
+    def _build_viewer(self) -> None:
+        pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=16)
+        self.split.pack2(pane, resize=True, shrink=False)
+        self.filename = label("", "section-title")
+        self.summary = label("", "subtle")
+        pane.pack_start(self.filename, False, False, 0)
+        pane.pack_start(self.summary, False, False, 0)
+
+        self.viewer = Gtk.Stack()
+        pane.pack_start(self.viewer, True, True, 0)
+        empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                        halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, margin=20)
+        icon = Gtk.Image.new_from_icon_name("audio-input-microphone", Gtk.IconSize.DIALOG)
+        icon.set_pixel_size(40)
+        empty.pack_start(icon, False, False, 0)
+        empty.pack_start(label("Selecione uma gravação", "section-title"), False, False, 0)
+        empty.pack_start(label("Ctrl+Alt+R  Reunião   ·   Ctrl+Alt+N  Nota Rápida"), False, False, 0)
+        self.viewer.add_named(empty, "empty")
+
+        document = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.viewer.add_named(document, "document")
+        actions = Gtk.FlowBox(
+            selection_mode=Gtk.SelectionMode.NONE, column_spacing=5, row_spacing=4,
+            min_children_per_line=1, max_children_per_line=3,
+        )
+        actions.get_style_context().add_class("actions")
+        self.copy_button = button("Copiar texto", "edit-copy-symbolic", self._copy)
+        self.play_button = button("Ouvir áudio", "media-playback-start-symbolic", self._play)
+        self.transcribe_button = button("Retranscrever", "view-refresh-symbolic", self._retranscribe)
+        self.rename_button = button("Renomear", "document-edit-symbolic", self._rename)
+        self.delete_audio_button = button("Apagar só áudio", "edit-clear-symbolic", lambda _: self._delete(False))
+        self.delete_all_button = button("Apagar tudo", "user-trash-symbolic", lambda _: self._delete(True))
+        for item in (self.copy_button, self.play_button, self.transcribe_button, self.rename_button,
+                     self.delete_audio_button, self.delete_all_button):
+            actions.add(item)
+        document.pack_start(actions, False, False, 0)
+        self.feedback = label("", "subtle")
+        document.pack_end(self.feedback, False, False, 0)
+
+        self.text_view = Gtk.TextView(
+            editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            left_margin=22, right_margin=22, top_margin=16, bottom_margin=18, pixels_below_lines=5,
+        )
+        self.text_view.get_style_context().add_class("transcript")
+        self.buffer = self.text_view.get_buffer()
+        self.buffer.create_tag("title", weight=Pango.Weight.BOLD, scale=1.22, pixels_below_lines=10)
+        self.buffer.create_tag("metadata", foreground="#567163", scale=0.91)
+        self.buffer.create_tag("time", foreground="#536f68", family="monospace", scale=0.88)
+        self.buffer.create_tag("mic", foreground="#286044", weight=Pango.Weight.BOLD)
+        self.buffer.create_tag("system", foreground="#785026", weight=Pango.Weight.BOLD)
+        self.doc_scroll = Gtk.ScrolledWindow(
+            shadow_type=Gtk.ShadowType.IN, hscrollbar_policy=Gtk.PolicyType.NEVER,
+        )
+        self.doc_scroll.add(self.text_view)
+        document.pack_start(self.doc_scroll, True, True, 0)
+
+    def _monitor(self, directory: Path):
+        monitor = Gio.File.new_for_path(str(directory)).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+        monitor.connect("changed", self._file_changed)
+        return monitor
+
+    def _file_changed(self, monitor, file, other_file, event) -> None:
+        paths = {Path(obj.get_path()) for obj in (file, other_file) if obj and obj.get_path()}
+        if monitor == self.state_monitor:
+            if not paths.intersection({cu.CONFIG_PATH, cu.HISTORY_PATH, cu.TRANSCRIBING_PATH}):
+                return
+        elif not any(path.suffix.lower() in AUDIO_SUFFIXES | {".md", ".txt"} for path in paths):
+            return
+        self._queue_scan()
+
+    def _queue_scan(self) -> None:
+        if self.closed:
+            return
+        if self.scan_source:
+            GLib.source_remove(self.scan_source)
+        self.scan_source = GLib.timeout_add(160, self._scan_library)
+
+    def _scan_library(self) -> bool:
+        self.scan_source = 0
+        if self.scanning:
+            self.pending_scan = True
+            return GLib.SOURCE_REMOVE
+        directory = Path(cu.load_config()["output_dir"]).expanduser().resolve()
+        if directory != self.directory:
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                monitor = self._monitor(directory)
+            except (OSError, GLib.Error) as exc:
+                self._error("Não foi possível abrir a biblioteca", str(exc))
+                return GLib.SOURCE_REMOVE
+            if self.library_monitor:
+                self.library_monitor.cancel()
+            self.directory, self.library_monitor = directory, monitor
+        self.scanning = True
+
+        def work() -> None:
+            try:
+                records, error = read_library(directory), ""
+            except (OSError, ValueError) as exc:
+                records, error = [], str(exc)
+            GLib.idle_add(self._update_library, records, error)
+
+        threading.Thread(target=work, daemon=True).start()
+        return GLib.SOURCE_REMOVE
+
+    def _update_library(self, records: list[Recording], error: str) -> bool:
+        self.scanning = False
+        if self.closed:
+            return GLib.SOURCE_REMOVE
+        if error:
+            self.library_empty.set_text(error)
+        elif records != self.records:
+            self.records = records
+            self.listbox.handler_block_by_func(self._item_selected)
+            for child in self.listbox.get_children():
+                self.listbox.remove(child)
+            for record in records:
+                row = Gtk.ListBoxRow()
+                row.record = record
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin=10)
+                box.pack_start(label(record.title, "row-title"), False, False, 0)
+                details = " · ".join(filter(None, [record.search_label, record.duration, " ".join(record.languages)]))
+                box.pack_start(label(details, "subtle"), False, False, 0)
+                row.status = label("", "subtle")
+                box.pack_start(row.status, False, False, 0)
+                row.add(box)
+                self.listbox.add(row)
+                row.show_all()
+            self.listbox.handler_unblock_by_func(self._item_selected)
+            self._select_visible(self.preferred_stem)
+        if not error:
+            self._empty_label()
+        self._refresh_status()
+        if self.pending_scan:
+            self.pending_scan = False
+            self._queue_scan()
+        return GLib.SOURCE_REMOVE
+
+    def _empty_label(self) -> None:
+        self.library_empty.set_text("Nenhum resultado" if self.query else "Nenhuma gravação")
+
+    def _matches(self, row: Gtk.ListBoxRow) -> bool:
+        return all(token in row.record.keywords for token in self.query)
+
+    def _search_changed(self, entry: Gtk.SearchEntry) -> None:
+        self.query = search_key(entry.get_text()).split()
+        self._empty_label()
+        self.listbox.invalidate_filter()
+        self._select_visible(self.preferred_stem)
+
+    def _select_visible(self, stem: str | None) -> None:
+        visible = [row for row in self.listbox.get_children() if self._matches(row)]
+        match = next((row for row in visible if row.record.stem == stem), None)
+        row = match or (visible[0] if visible else None)
+        self.listbox.handler_block_by_func(self._item_selected)
+        self.listbox.select_row(row)
+        self.listbox.handler_unblock_by_func(self._item_selected)
+        self._show_record(row.record if row else None)
+
+    def _item_selected(self, _box: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
+        if row:
+            self.preferred_stem = row.record.stem
+        self._show_record(row.record if row else None)
+
+    def _show_record(self, record: Recording | None) -> None:
+        if record is not None and record == self.selected:
+            return
+        if record != self.selected:
+            self.selected = record
+            self._set_feedback("")
+        if record is None:
+            self.filename.set_text("")
+            self.summary.set_text("")
+            self.viewer.set_visible_child_name("empty")
+            return
+        self.viewer.set_visible_child_name("document")
+        self.filename.set_text(record.filename)
+        self._render_transcript(record)
+        self._refresh_status()
+
+    def _render_transcript(self, record: Recording) -> None:
+        self.buffer.set_text("")
+        content = record.markdown_content or record.plain_content
+        if not content:
+            self.buffer.set_text("A transcrição aparecerá aqui quando estiver pronta.")
+        previous_blank = False
+        for raw in content.splitlines():
+            line = raw.replace("**", "").replace("\x60", "")
+            if line == "---" or (not line and previous_blank):
+                continue
+            previous_blank = not line
+            parsed = SPEECH.match(line)
+            end = self.buffer.get_end_iter
+            if raw.startswith("# "):
+                self.buffer.insert_with_tags_by_name(end(), line[2:], "title")
+            elif meta := METADATA.match(raw):
+                self.buffer.insert_with_tags_by_name(end(), f"{meta[1]}  ·  {meta[2].replace(chr(96), '')}", "metadata")
+            elif parsed:
+                timestamp, speaker, speech = parsed.groups()
+                self.buffer.insert_with_tags_by_name(end(), timestamp + "  ", "time")
+                if speaker:
+                    self.buffer.insert_with_tags_by_name(end(), speaker + ": ", "mic" if speaker == "Você" else "system")
+                self.buffer.insert(end(), speech)
+            else:
+                self.buffer.insert(end(), line)
+            self.buffer.insert(end(), "\n")
+        self.doc_scroll.get_vadjustment().set_value(0)
+
+    def _refresh_devices(self) -> bool:
+        if not self.checking_devices:
+            self.checking_devices = True
+
+            def work() -> None:
+                GLib.idle_add(self._update_devices, cu.get_default_audio_devices())
+
+            threading.Thread(target=work, daemon=True).start()
+        return GLib.SOURCE_CONTINUE
+
+    def _update_devices(self, devices: dict) -> bool:
+        self.checking_devices = False
+        self.devices = devices
+        return GLib.SOURCE_REMOVE
+
+    def _refresh_capture(self) -> bool:
+        active = cu.read_json_if_alive(cu.ACTIVE_PATH)
+        job = cu.read_json_if_alive(cu.TRANSCRIBING_PATH)
+        if (active, job) != (self.active, self.job):
+            self.active, self.job = active, job
+            self._refresh_status()
+        mode = active.get("mode", "meeting") if active else ""
+        if mode != self.mode:
+            self.mode = mode
+            for control, name, idle_icon, stop_label in (
+                (self.meeting_button, "meeting", "media-record-symbolic", "Parar e Transcrever"),
+                (self.note_button, "note", "audio-input-microphone-symbolic", "Parar Nota"),
+            ):
+                recording = mode == name
+                idle_label = "Gravar Reunião (Mic + Sistema)" if name == "meeting" else "Nota Rápida (Só Mic)"
+                control.set_label(stop_label if recording else idle_label)
+                control.get_image().set_from_icon_name(
+                    "media-playback-stop-symbolic" if recording else idle_icon, Gtk.IconSize.BUTTON,
+                )
+        values = cu.read_json(cu.LEVELS_PATH) if active else {}
+        if not values or values.get("mode") != mode or time.time() - values.get("ts", 0) > 0.65:
+            values = {}
+        live = time.time() - active["started_epoch"] if active else 0
+        self.timer.set_text(duration_label(live))
+        timer_style = self.timer.get_style_context()
+        if active:
+            timer_style.add_class("recording")
+        else:
+            timer_style.remove_class("recording")
+        mic_warning = bool(values.get("mic_muted_warning"))
+        mic_name = self.devices["source_label"]
+        sink_name = self.devices["sink_label"]
+        self.mic[1].set_text(f"Mic (Esq) · {mic_name}" + (" · Sem sinal" if mic_warning else ""))
+        self.sink[1].set_text(f"Saída (Dir) · {sink_name}" + (" · Inativa" if mode == "note" else ""))
+        self.mic[1].set_tooltip_text(self.mic[1].get_text())
+        self.sink[1].set_tooltip_text(self.sink[1].get_text())
+        if mic_warning:
+            self.mic[1].get_style_context().add_class("warning")
+        else:
+            self.mic[1].get_style_context().remove_class("warning")
+        self.sink[0].set_opacity(0.48 if mode == "note" else 1.0)
+        for index, (channel, key) in enumerate(((self.mic, "mic_level"), (self.sink, "sys_level"))):
+            target = values.get(key, 0.0)
+            self.level_values[index] += (target - self.level_values[index]) * 0.45
+            channel[2].set_fraction(self.level_values[index] if active and not (index and mode == "note") else 0)
+        self.meeting_button.set_sensitive(not self.capture_command and mode != "note")
+        self.note_button.set_sensitive(not self.capture_command and mode != "meeting")
+        self.title_entry.set_sensitive(not active and not self.capture_command)
+        return GLib.SOURCE_CONTINUE
+
+    @staticmethod
+    def _status(record: Recording, active, job) -> str:
+        if job and record.audio and str(record.audio) == job.get("audio_path"):
+            return "⏳ Transcrevendo…"
+        if active and record.audio and str(record.audio) == active.get("audio_path"):
+            return "🔴 Gravando"
+        if record.transcribed:
+            return "✅ Transcrito"
+        return "🎧 Só áudio"
+
+    def _refresh_status(self) -> None:
+        for row in self.listbox.get_children():
+            has_audio = "Áudio disponível" if row.record.audio else "Áudio ausente"
+            status = self._status(row.record, self.active, self.job)
+            row.status.set_text(f"{status} · {has_audio}")
+        record = self.selected
+        if not record:
+            return
+        status = self._status(record, self.active, self.job)
+        audio_status = "Áudio disponível" if record.audio else "Áudio ausente"
+        self.summary.set_text(" · ".join(filter(None, [
+            record.mode, record.search_label, record.duration, "/".join(record.languages), status, audio_status,
+        ])))
+        locked = status in {"🔴 Gravando", "⏳ Transcrevendo…"}
+        mutable = not locked and not self.action_running
+        self.copy_button.set_sensitive(bool(record.plain_content))
+        self.play_button.set_sensitive(bool(record.audio) and status != "🔴 Gravando")
+        self.transcribe_button.set_sensitive(bool(record.audio) and mutable and not self.job)
+        self.rename_button.set_sensitive(mutable)
+        self.delete_audio_button.set_sensitive(bool(record.audio) and mutable)
+        self.delete_all_button.set_sensitive(mutable)
+
+    def _launch(self, *command: str, done=None) -> None:
+        try:
+            proc = Gio.Subprocess.new(
+                command, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+            )
+        except GLib.Error as exc:
+            if done:
+                done(False, str(exc))
+            else:
+                self._error("Não foi possível abrir", str(exc))
+            return
+
+        def complete(child, result) -> None:
+            if self.closed:
+                return
+            try:
+                _, stdout, stderr = child.communicate_utf8_finish(result)
+                ok = child.get_successful()
+                detail = (stderr or stdout or "").strip()
+            except GLib.Error as exc:
+                ok, detail = False, str(exc)
+            if done:
+                done(ok, detail)
+            elif not ok:
+                self._error("Não foi possível abrir", detail)
+
+        proc.communicate_utf8_async(None, None, complete)
+
+    def _toggle_record(self, mode: str) -> None:
+        if self.capture_command:
+            return
+        starting = not cu.read_json_if_alive(cu.ACTIVE_PATH)
+        command = [RECORDER, "start" if starting else "stop"]
+        if starting:
+            if mode == "note":
+                command.append("--mic-only")
+            title = self.title_entry.get_text().strip()
+            if title:
+                command.append(f"--name={title}")
+        self.capture_command = True
+        self._refresh_capture()
+
+        def done(ok, detail) -> None:
+            self.capture_command = False
+            if ok and starting:
+                self.title_entry.set_text("")
+            elif not ok:
+                self._error("Não foi possível alterar a gravação", detail)
+            self._refresh_capture()
+            self._queue_scan()
+
+        self._launch(*command, done=done)
+
+    def _set_feedback(self, text: str, *, temporary: bool = True) -> None:
+        if self.feedback_source:
+            GLib.source_remove(self.feedback_source)
+            self.feedback_source = 0
+        self.feedback.set_text(text)
+        if text and temporary:
+            self.feedback_source = GLib.timeout_add(2200, self._clear_feedback)
+
+    def _clear_feedback(self) -> bool:
+        self.feedback.set_text("")
+        self.feedback_source = 0
+        return GLib.SOURCE_REMOVE
+
+    def _copy(self, _button) -> None:
+        if self.selected and self.selected.plain_content:
+            gtk_clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            gtk_clipboard.set_text(self.selected.plain_content, -1)
+            self._set_feedback("Copiado!")
+            if not cu.copy_text_to_clipboard(self.selected.plain_content):
+                gtk_clipboard.store()
+
+    def _play(self, _button) -> None:
+        if self.selected and self.selected.audio:
+            self._launch("xdg-open", str(self.selected.audio))
+
+    def _dialog(self, title: str, accept: str) -> tuple[Gtk.Dialog, Gtk.Box]:
+        dialog = Gtk.Dialog(title=title, transient_for=self, modal=True, destroy_with_parent=True)
+        dialog.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+        dialog.add_button(accept, Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        box = dialog.get_content_area()
+        box.set_spacing(10)
+        box.set_border_width(16)
+        return dialog, box
+
+    def _preferences(self, _button) -> None:
+        dialog, box = self._dialog("Preferências", "Salvar")
+        cfg = cu.load_config()
+        options = {}
+        for key, name in PREFS:
+            check = Gtk.CheckButton(label=name, active=bool(cfg[key]))
+            box.pack_start(check, False, False, 0)
+            options[key] = check
+        box.pack_start(Gtk.Separator(), False, False, 4)
+        fmt = combo(FORMATS, cfg["format"])
+        model = combo(MODELS, cfg["whisper_model"])
+        for control, name in ((fmt, "Formato de gravação"), (model, "Modelo de transcrição")):
+            box.pack_start(label(name), False, False, 0)
+            box.pack_start(control, False, False, 0)
+        dialog.show_all()
+        try:
+            if dialog.run() == Gtk.ResponseType.OK:
+                chosen = {key: check.get_active() for key, check in options.items()}
+                chosen.update(format=fmt.get_active_id(), whisper_model=model.get_active_id())
+                cu.update_config({key: value for key, value in chosen.items() if value != cfg[key]})
+        except OSError as exc:
+            self._error("Não foi possível salvar as preferências", str(exc))
+        finally:
+            dialog.destroy()
+
+    def _retranscribe(self, _button) -> None:
+        record = self.selected
+        if not record or not record.audio or not self._can_change(record):
+            return
+        dialog, box = self._dialog("Retranscrever", "Transcrever")
+        channels = combo((("auto", "Automático"), ("mono", "Mono"), ("dual-channel", "Canais separados")), "auto")
+        model = combo((("current", "Modelo das preferências"), *MODELS), "current")
+        for control, name in ((channels, "Canais"), (model, "Modelo de transcrição")):
+            box.pack_start(label(name), False, False, 0)
+            box.pack_start(control, False, False, 0)
+        dialog.show_all()
+        response = dialog.run()
+        chosen_channels, chosen_model = channels.get_active_id(), model.get_active_id()
+        dialog.destroy()
+        if response != Gtk.ResponseType.OK or not self._can_change(record):
+            return
+        cmd = [RECORDER, "transcribe", "--background", "--output-dir", str(record.audio.parent), str(record.audio)]
+        if chosen_channels != "auto":
+            cmd.append(f"--{chosen_channels}")
+        if chosen_model != "current":
+            cmd += ["--model", chosen_model]
+        self.action_running = True
+        self._refresh_status()
+
+        def done(ok, detail) -> None:
+            self.action_running = False
+            if ok:
+                self._set_feedback("Transcrição solicitada.")
+            else:
+                self._error("Não foi possível retranscrever", detail)
+            self._refresh_capture()
+            self._refresh_status()
+
+        self._launch(*cmd, done=done)
+
+    def _can_change(self, record: Recording) -> bool:
+        active = cu.read_json_if_alive(cu.ACTIVE_PATH)
+        job = cu.read_json_if_alive(cu.TRANSCRIBING_PATH)
+        if self._status(record, active, job) in {"🔴 Gravando", "⏳ Transcrevendo…"}:
+            self._error("Gravação em uso", "Aguarde o fim da gravação ou da transcrição.")
+            return False
+        return True
+
+    def _rename(self, _button) -> None:
+        record = self.selected
+        if not record or not self._can_change(record):
+            return
+        dialog, box = self._dialog("Renomear gravação", "Renomear")
+        entry = Gtk.Entry(text=record.title, activates_default=True)
+        entry.set_width_chars(40)
+        box.pack_start(label("Novo título"), False, False, 0)
+        box.pack_start(entry, False, False, 0)
+        dialog.show_all()
+        response = dialog.run()
+        title = entry.get_text()
+        dialog.destroy()
+        if response != Gtk.ResponseType.OK or not self._can_change(record):
+            return
+        try:
+            self.preferred_stem = rename_recording(record, title)
+        except (OSError, ValueError) as exc:
+            self._error("Não foi possível renomear", str(exc))
+        self._queue_scan()
+
+    def _delete(self, all_files: bool) -> None:
+        record = self.selected
+        if not record or not self._can_change(record):
+            return
+        description = ("Apagar o áudio e a transcrição de " if all_files else "Apagar só o áudio de ")
+        message = Gtk.MessageDialog(
+            transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
+            text=f"{description}“{record.title}”?",
+            secondary_text="Os arquivos apagados não poderão ser recuperados." if all_files
+            else "A transcrição ficará na biblioteca.",
+        )
+        message.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+        erase = message.add_button("Apagar", Gtk.ResponseType.OK)
+        erase.get_style_context().add_class("destructive-action")
+        message.set_default_response(Gtk.ResponseType.CANCEL)
+        response = message.run()
+        message.destroy()
+        if response != Gtk.ResponseType.OK or not self._can_change(record):
+            return
+        paths = (record.audio, record.markdown, record.text) if all_files else (record.audio,)
+        failures = []
+        for path in paths:
+            if path:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    failures.append(str(exc))
+        if failures:
+            self._error("Não foi possível apagar todos os arquivos selecionados", "\n".join(failures))
+        self._queue_scan()
+
+    def _error(self, title: str, detail: str) -> None:
+        message = Gtk.MessageDialog(
+            transient_for=self, modal=True, message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.CLOSE, text=title, secondary_text=detail,
+        )
+        message.run()
+        message.destroy()
+
+    def _shutdown(self, _window) -> None:
+        self.closed = True
+        for source in [*self.timers, self.scan_source, self.feedback_source]:
+            if source:
+                GLib.source_remove(source)
+        for monitor in (self.state_monitor, self.library_monitor):
+            if monitor:
+                monitor.cancel()
+
+
+class Studio(Gtk.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id="io.github.jeanmartina.MeetingRecStudio")
+
+    def do_startup(self) -> None:
+        Gtk.Application.do_startup(self)
+        GLib.set_application_name("MeetingRec Studio")
+        style = Gtk.CssProvider()
+        style.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), style, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def do_activate(self) -> None:
+        window = self.get_active_window()
+        if not window:
+            cu.ensure_dirs()
+            window = StudioWindow(self)
+        window.present()
+
+
+if __name__ == "__main__":
+    raise SystemExit(Studio().run(sys.argv))
