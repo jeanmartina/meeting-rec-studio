@@ -1,2 +1,9 @@
 faster-whisper>=1.2.0
 numpy>=1.26.0
+google-auth>=2.29
+google-auth-oauthlib>=1.2
+google-api-python-client>=2.120
+keyring>=25
+secretstorage>=3.3
+markdown-it-py>=3
+weasyprint>=62

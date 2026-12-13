@@ -518,6 +518,72 @@ def cmd_devices(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_summarize(args: argparse.Namespace) -> int:
+    from ai_summarizer import summarize
+    from gdrive_sync import sync_if_enabled
+
+    path = summarize(args.path, args.template, args.provider)
+    print(path)
+    sync_if_enabled(path.parent, path.name.removesuffix(".summary.md"))
+    return 0
+
+
+def cmd_pdf(args: argparse.Namespace) -> int:
+    from gdrive_sync import sync_if_enabled
+    from pdf_exporter import resolve_summary
+
+    path = resolve_summary(args.path)
+    command = [str(cu.VENV_PYTHON), str(SHARE_DIR / "pdf_exporter.py"),
+               str(path), "--section", args.section]
+    if args.output:
+        command += ["--output", str(args.output)]
+    result = subprocess.run(command, check=False)
+    if not result.returncode and (args.output is None or args.output.resolve() == path.with_suffix(".pdf")):
+        sync_if_enabled(path.parent, path.name.removesuffix(".summary.md"))
+    return result.returncode
+
+
+def cmd_drive(args: argparse.Namespace) -> int:
+    from gdrive_sync import call
+
+    result = call("sync-stem", args.stem) if args.stem else call("sync-all")
+    print(f"{result['uploaded']} enviados, {result['updated']} atualizados, "
+          f"{result['skipped']} já sincronizados, {result['failed']} com erro.")
+    return int(bool(result["failed"]))
+
+
+def cmd_plaud(args: argparse.Namespace) -> int:
+    from plaud_importer import copy_recordings, scan
+
+    usb, mounts, items = scan(args.path)
+    if args.command == "plaud-scan":
+        print(json.dumps({"usb": usb, "mounts": [str(p) for p in mounts],
+                          "recordings": [{"path": str(item.path), "size": item.size,
+                                          "mtime_ns": item.mtime_ns} for item in items]}, ensure_ascii=False, indent=2))
+        return 0
+    if args.files:
+        selected = {Path(path).resolve() for path in args.files}
+        items = [item for item in items if item.path in selected]
+    elif not args.all and items:
+        for index, item in enumerate(items, 1):
+            print(f"{index}. {item.relative}")
+        if not sys.stdin.isatty():
+            raise ValueError("Selecione os áudios em um terminal ou use --all.")
+        selected = {int(value) for value in input("Números dos áudios (separados por espaço): ").split()}
+        items = [item for index, item in enumerate(items, 1) if index in selected]
+    output = Path(cu.load_config()["output_dir"]).expanduser().resolve()
+    paths, errors = copy_recordings(items, output)
+    for path in paths:
+        print(path, flush=True)
+    if args.transcribe and paths:
+        from plaud_importer import transcribe_imports
+
+        errors.extend(transcribe_imports(paths, output, args.summarize))
+    if errors:
+        print("\n".join(errors), file=sys.stderr)
+    return int(bool(errors))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="meeting-rec", description="PipeWire dual-channel meeting recorder")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -557,6 +623,33 @@ def main() -> int:
     p_dev = sub.add_parser("devices", help="Listar dispositivos padrão PipeWire")
     p_dev.set_defaults(func=cmd_devices)
 
+    p_ai = sub.add_parser("summarize", help="Gerar resumo com um CLI de IA")
+    p_ai.add_argument("path", type=Path)
+    p_ai.add_argument("--template")
+    p_ai.add_argument("--provider", choices=["codex", "claude"])
+    p_ai.set_defaults(func=cmd_summarize)
+
+    p_pdf = sub.add_parser("export-pdf", help="Exportar o resumo em PDF")
+    p_pdf.add_argument("path", type=Path)
+    p_pdf.add_argument("--section", choices=["all", "pt", "original"], default="all")
+    p_pdf.add_argument("--output", type=Path)
+    p_pdf.set_defaults(func=cmd_pdf)
+
+    p_drive = sub.add_parser("sync", help="Sincronizar a biblioteca com o Google Drive")
+    p_drive.add_argument("stem", nargs="?")
+    p_drive.set_defaults(func=cmd_drive)
+
+    for command in ("plaud-scan", "plaud-import"):
+        p_plaud = sub.add_parser(command, help="Procurar ou importar áudios do Plaud")
+        p_plaud.add_argument("--path", type=Path)
+        p_plaud.set_defaults(func=cmd_plaud)
+        if command == "plaud-import":
+            selection = p_plaud.add_mutually_exclusive_group()
+            selection.add_argument("--all", action="store_true")
+            selection.add_argument("--files", nargs="+")
+            p_plaud.add_argument("--transcribe", action="store_true")
+            p_plaud.add_argument("--summarize", action=argparse.BooleanOptionalAction, default=None)
+
     p_daemon = sub.add_parser("_daemon")
     p_daemon.add_argument("--audio-path", required=True, type=Path)
     p_daemon.add_argument("--format", required=True)
@@ -568,7 +661,11 @@ def main() -> int:
     )
 
     args = parser.parse_args()
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

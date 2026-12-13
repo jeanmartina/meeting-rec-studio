@@ -23,10 +23,7 @@ class TestMeetingRecStudioRepo(unittest.TestCase):
             BIN_DIR / "meeting-rec",
             BIN_DIR / "meeting-rec-tray",
             BIN_DIR / "meeting-rec-ui",
-            SRC_DIR / "config_utils.py",
-            SRC_DIR / "transcribe_worker.py",
-            SRC_DIR / "clipboard_helper.py",
-            SRC_DIR / "studio_library.py",
+            *SRC_DIR.glob("*.py"),
         ]
         for path in targets:
             self.assertTrue(path.exists(), f"Missing {path}")
@@ -71,15 +68,16 @@ class TestMeetingRecStudioRepo(unittest.TestCase):
     def test_no_hardcoded_home_paths_in_repo(self) -> None:
         for path in [
             *BIN_DIR.glob("*"),
-            *SRC_DIR.glob("*.py"),
+            *SRC_DIR.rglob("*"),
             *(REPO_ROOT / "packaging").glob("*"),
             REPO_ROOT / "install.sh",
             REPO_ROOT / "uninstall.sh",
+            REPO_ROOT / "README.md",
         ]:
-            if not path.is_file():
+            if not path.is_file() or path.suffix == ".pyc":
                 continue
             content = path.read_text(encoding="utf-8")
-            self.assertNotIn("/home/jeanmartina", content, f"Hardcoded user path found in {path}")
+            self.assertNotIn(str(Path("/home") / "jeanmartina"), content, f"Hardcoded user path found in {path}")
 
     def test_transcribe_worker_imports_cleanly(self) -> None:
         spec = importlib.util.spec_from_file_location("transcribe_worker", SRC_DIR / "transcribe_worker.py")

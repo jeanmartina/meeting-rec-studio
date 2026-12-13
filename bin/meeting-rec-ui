@@ -21,6 +21,7 @@ sys.path.insert(0, str(SHARE_DIR))
 
 import config_utils as cu
 from studio_library import AUDIO_SUFFIXES, METADATA, Recording, duration_label, read_library, rename_recording, search_key
+from studio_integrations import StudioIntegrations, page
 
 CSS = b"""
 window.studio { background: #f8f6f0; color: #233630; }
@@ -101,7 +102,7 @@ def combo(options: tuple, selected: str) -> Gtk.ComboBoxText:
     return widget
 
 
-class StudioWindow(Gtk.ApplicationWindow):
+class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
     def __init__(self, app: Gtk.Application) -> None:
         super().__init__(application=app, title="MeetingRec Studio")
         self.set_default_size(1100, 700)
@@ -136,6 +137,7 @@ class StudioWindow(Gtk.ApplicationWindow):
         layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.add(layout)
         self._build_controls(layout)
+        self.build_integrations(layout)
         self.split = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         layout.pack_start(self.split, True, True, 0)
         self._build_library()
@@ -147,6 +149,7 @@ class StudioWindow(Gtk.ApplicationWindow):
         self._show_record(None)
         self._queue_scan()
         self._refresh_devices()
+        self.refresh_integrations()
         self._refresh_capture()
         self.timers = [
             GLib.timeout_add(65, self._refresh_capture),
@@ -244,18 +247,24 @@ class StudioWindow(Gtk.ApplicationWindow):
             min_children_per_line=1, max_children_per_line=3,
         )
         actions.get_style_context().add_class("actions")
-        self.copy_button = button("Copiar texto", "edit-copy-symbolic", self._copy)
+        self.copy_button = button("📋 Copiar Transcrição", "edit-copy-symbolic", self._copy)
         self.play_button = button("Ouvir áudio", "media-playback-start-symbolic", self._play)
         self.transcribe_button = button("Retranscrever", "view-refresh-symbolic", self._retranscribe)
         self.rename_button = button("Renomear", "document-edit-symbolic", self._rename)
         self.delete_audio_button = button("Apagar só áudio", "edit-clear-symbolic", lambda _: self._delete(False))
         self.delete_all_button = button("Apagar tudo", "user-trash-symbolic", lambda _: self._delete(True))
-        for item in (self.copy_button, self.play_button, self.transcribe_button, self.rename_button,
+        for item in (self.play_button, self.transcribe_button, self.rename_button,
                      self.delete_audio_button, self.delete_all_button):
             actions.add(item)
         document.pack_start(actions, False, False, 0)
         self.feedback = label("", "subtle")
         document.pack_end(self.feedback, False, False, 0)
+        notebook = Gtk.Notebook()
+        document.pack_start(notebook, True, True, 0)
+        self.build_summary(notebook)
+        transcript = page(notebook, "📝 Transcrição")
+        self.copy_button.set_halign(Gtk.Align.START)
+        transcript.pack_start(self.copy_button, False, False, 0)
 
         self.text_view = Gtk.TextView(
             editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR,
@@ -272,7 +281,7 @@ class StudioWindow(Gtk.ApplicationWindow):
             shadow_type=Gtk.ShadowType.IN, hscrollbar_policy=Gtk.PolicyType.NEVER,
         )
         self.doc_scroll.add(self.text_view)
-        document.pack_start(self.doc_scroll, True, True, 0)
+        transcript.pack_start(self.doc_scroll, True, True, 0)
 
     def _monitor(self, directory: Path):
         monitor = Gio.File.new_for_path(str(directory)).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
@@ -282,9 +291,13 @@ class StudioWindow(Gtk.ApplicationWindow):
     def _file_changed(self, monitor, file, other_file, event) -> None:
         paths = {Path(obj.get_path()) for obj in (file, other_file) if obj and obj.get_path()}
         if monitor == self.state_monitor:
-            if not paths.intersection({cu.CONFIG_PATH, cu.HISTORY_PATH, cu.TRANSCRIBING_PATH}):
+            if not paths.intersection({cu.CONFIG_PATH, cu.HISTORY_PATH, cu.TRANSCRIBING_PATH,
+                                       cu.SUMMARIZING_PATH, cu.SYNCING_PATH, cu.SYNC_ERROR_PATH,
+                                       cu.STATE_DIR / "gdrive_sync_state.json"}):
                 return
-        elif not any(path.suffix.lower() in AUDIO_SUFFIXES | {".md", ".txt"} for path in paths):
+            self.refresh_integrations()
+        elif not any(path.suffix.lower() in AUDIO_SUFFIXES | {".md", ".txt"} or
+                     path.name.endswith(".summary.pdf") for path in paths):
             return
         self._queue_scan()
 
@@ -396,6 +409,7 @@ class StudioWindow(Gtk.ApplicationWindow):
         self.viewer.set_visible_child_name("document")
         self.filename.set_text(record.filename)
         self._render_transcript(record)
+        self.render_summary(record)
         self._refresh_status()
 
     def _render_transcript(self, record: Recording) -> None:
@@ -491,12 +505,13 @@ class StudioWindow(Gtk.ApplicationWindow):
         self.title_entry.set_sensitive(not active and not self.capture_command)
         return GLib.SOURCE_CONTINUE
 
-    @staticmethod
-    def _status(record: Recording, active, job) -> str:
+    def _status(self, record: Recording, active, job) -> str:
         if job and record.audio and str(record.audio) == job.get("audio_path"):
             return "⏳ Transcrevendo…"
         if active and record.audio and str(record.audio) == active.get("audio_path"):
             return "🔴 Gravando"
+        if self.summary_job and self.summary_job.get("stem") == record.stem:
+            return "✨ Gerando resumo…"
         if record.transcribed:
             return "✅ Transcrito"
         return "🎧 Só áudio"
@@ -505,7 +520,7 @@ class StudioWindow(Gtk.ApplicationWindow):
         for row in self.listbox.get_children():
             has_audio = "Áudio disponível" if row.record.audio else "Áudio ausente"
             status = self._status(row.record, self.active, self.job)
-            row.status.set_text(f"{status} · {has_audio}")
+            row.status.set_text(" · ".join(filter(None, [status, has_audio, self.record_drive_status(row.record)])))
         record = self.selected
         if not record:
             return
@@ -513,8 +528,9 @@ class StudioWindow(Gtk.ApplicationWindow):
         audio_status = "Áudio disponível" if record.audio else "Áudio ausente"
         self.summary.set_text(" · ".join(filter(None, [
             record.mode, record.search_label, record.duration, "/".join(record.languages), status, audio_status,
+            self.record_drive_status(record),
         ])))
-        locked = status in {"🔴 Gravando", "⏳ Transcrevendo…"}
+        locked = status in {"🔴 Gravando", "⏳ Transcrevendo…", "✨ Gerando resumo…"}
         mutable = not locked and not self.action_running
         self.copy_button.set_sensitive(bool(record.plain_content))
         self.play_button.set_sensitive(bool(record.audio) and status != "🔴 Gravando")
@@ -522,6 +538,7 @@ class StudioWindow(Gtk.ApplicationWindow):
         self.rename_button.set_sensitive(mutable)
         self.delete_audio_button.set_sensitive(bool(record.audio) and mutable)
         self.delete_all_button.set_sensitive(mutable)
+        self.summary_status(record, mutable)
 
     def _launch(self, *command: str, done=None) -> None:
         try:
@@ -613,24 +630,36 @@ class StudioWindow(Gtk.ApplicationWindow):
 
     def _preferences(self, _button) -> None:
         dialog, box = self._dialog("Preferências", "Salvar")
+        dialog.set_default_size(720, 465)
+        notebook = Gtk.Notebook()
+        box.pack_start(notebook, True, True, 0)
+        recording = page(notebook, "Gravação & STT")
         cfg = cu.load_config()
         options = {}
         for key, name in PREFS:
             check = Gtk.CheckButton(label=name, active=bool(cfg[key]))
-            box.pack_start(check, False, False, 0)
+            recording.pack_start(check, False, False, 0)
             options[key] = check
-        box.pack_start(Gtk.Separator(), False, False, 4)
+        recording.pack_start(Gtk.Separator(), False, False, 4)
         fmt = combo(FORMATS, cfg["format"])
         model = combo(MODELS, cfg["whisper_model"])
         for control, name in ((fmt, "Formato de gravação"), (model, "Modelo de transcrição")):
-            box.pack_start(label(name), False, False, 0)
-            box.pack_start(control, False, False, 0)
+            recording.pack_start(label(name), False, False, 0)
+            recording.pack_start(control, False, False, 0)
+        settings = [self.ai_preferences(notebook, cfg), self.drive_preferences(notebook, cfg),
+                    self.plaud_preferences(notebook, cfg)]
         dialog.show_all()
         try:
             if dialog.run() == Gtk.ResponseType.OK:
                 chosen = {key: check.get_active() for key, check in options.items()}
                 chosen.update(format=fmt.get_active_id(), whisper_model=model.get_active_id())
+                for read_settings in settings:
+                    chosen.update(read_settings())
                 cu.update_config({key: value for key, value in chosen.items() if value != cfg[key]})
+                self.refresh_integrations()
+                self.plaud_watcher.refresh()
+                if self.selected:
+                    self.render_summary(self.selected)
         except OSError as exc:
             self._error("Não foi possível salvar as preferências", str(exc))
         finally:
@@ -674,8 +703,8 @@ class StudioWindow(Gtk.ApplicationWindow):
     def _can_change(self, record: Recording) -> bool:
         active = cu.read_json_if_alive(cu.ACTIVE_PATH)
         job = cu.read_json_if_alive(cu.TRANSCRIBING_PATH)
-        if self._status(record, active, job) in {"🔴 Gravando", "⏳ Transcrevendo…"}:
-            self._error("Gravação em uso", "Aguarde o fim da gravação ou da transcrição.")
+        if self._status(record, active, job) in {"🔴 Gravando", "⏳ Transcrevendo…", "✨ Gerando resumo…"}:
+            self._error("Gravação em uso", "Aguarde o fim da gravação, da transcrição ou do resumo.")
             return False
         return True
 
@@ -696,6 +725,10 @@ class StudioWindow(Gtk.ApplicationWindow):
             return
         try:
             self.preferred_stem = rename_recording(record, title)
+            if self.preferred_stem != record.stem and self.drive_cfg["gdrive_enabled"] and self.drive_cfg["gdrive_auto_sync"]:
+                self.sync_library(stem=self.preferred_stem)
+        except BlockingIOError:
+            self._error("Sincronização em andamento", "Tente renomear quando a operação do Google Drive terminar.")
         except (OSError, ValueError) as exc:
             self._error("Não foi possível renomear", str(exc))
         self._queue_scan()
@@ -704,7 +737,7 @@ class StudioWindow(Gtk.ApplicationWindow):
         record = self.selected
         if not record or not self._can_change(record):
             return
-        description = ("Apagar o áudio e a transcrição de " if all_files else "Apagar só o áudio de ")
+        description = ("Apagar todos os arquivos locais de " if all_files else "Apagar só o áudio de ")
         message = Gtk.MessageDialog(
             transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
             text=f"{description}“{record.title}”?",
@@ -719,7 +752,7 @@ class StudioWindow(Gtk.ApplicationWindow):
         message.destroy()
         if response != Gtk.ResponseType.OK or not self._can_change(record):
             return
-        paths = (record.audio, record.markdown, record.text) if all_files else (record.audio,)
+        paths = record.files if all_files else (record.audio,)
         failures = []
         for path in paths:
             if path:
@@ -741,6 +774,7 @@ class StudioWindow(Gtk.ApplicationWindow):
 
     def _shutdown(self, _window) -> None:
         self.closed = True
+        self.plaud_watcher.close()
         for source in [*self.timers, self.scan_source, self.feedback_source]:
             if source:
                 GLib.source_remove(source)
@@ -751,7 +785,15 @@ class StudioWindow(Gtk.ApplicationWindow):
 
 class Studio(Gtk.Application):
     def __init__(self) -> None:
-        super().__init__(application_id="io.github.jeanmartina.MeetingRecStudio")
+        super().__init__(application_id="io.github.jeanmartina.MeetingRecStudio",
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.add_main_option("plaud", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE, "Abrir importação Plaud", None)
+
+    def do_command_line(self, command_line) -> int:
+        self.activate()
+        if command_line.get_options_dict().contains("plaud"):
+            GLib.idle_add(self.get_active_window().open_plaud)
+        return 0
 
     def do_startup(self) -> None:
         Gtk.Application.do_startup(self)

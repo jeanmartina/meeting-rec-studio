@@ -28,6 +28,7 @@ BIN_REC = Path.home() / ".local" / "bin" / "meeting-rec"
 BIN_UI = BIN_REC.with_name("meeting-rec-ui")
 sys.path.insert(0, str(SHARE_DIR))
 import config_utils as cu  # noqa: E402
+from plaud_importer import USB_ONLY, VolumeWatcher
 
 
 def launch(*command: str) -> None:
@@ -181,10 +182,29 @@ class MeetingRecTray:
 
         self._refresh()
         GLib.timeout_add(1000, self._refresh)
+        self.plaud_seen = None
+        self.plaud_item = Gtk.MenuItem(label="📥 Importar do Plaud / Pasta…")
+        self.plaud_item.connect("activate", lambda _: launch(str(BIN_UI), "--plaud"))
+        self.menu.insert(self.plaud_item, 2)
+        self.plaud_item.show()
+        self.plaud_watcher = VolumeWatcher(self._on_plaud)
+
+    def _on_plaud(self, usb, mounts, items):
+        state = ({item.key for item in items}, bool(usb and not mounts))
+        previous, usb_only = self.plaud_seen or (set(), False)
+        self.plaud_seen = state
+        if state[0] - previous:
+            cu.notify(f"Plaud conectado — {len(items)} novos áudios encontrados",
+                      "Selecione os áudios para importar no MeetingRec Studio.", "drive-removable-media")
+            launch(str(BIN_UI), "--plaud")
+        elif state[1] and not usb_only:
+            cu.notify("Dispositivo Plaud detectado", USB_ONLY, "drive-removable-media")
 
     def _refresh(self) -> bool:
         active = cu.read_json_if_alive(cu.ACTIVE_PATH)
         transcribing = cu.read_json_if_alive(cu.TRANSCRIBING_PATH)
+        summarizing = cu.read_json_if_alive(cu.SUMMARIZING_PATH)
+        syncing = cu.read_json_if_alive(cu.SYNCING_PATH)
         self._sync_preferences()
 
         now = time.monotonic()
@@ -209,6 +229,12 @@ class MeetingRecTray:
         elif transcribing:
             self.indicator.set_icon_full("document-edit", "Transcrevendo gravação")
             self.indicator.set_label(" Transcrevendo...", " Transcrevendo...")
+            self.item_start_named.set_sensitive(True)
+            devs = self._devices
+        elif summarizing or syncing:
+            status = "✨ Resumindo…" if summarizing else "☁️ Sincronizando…"
+            self.indicator.set_icon_full("document-edit" if summarizing else "folder-remote", status)
+            self.indicator.set_label(f" {status}", status)
             self.item_start_named.set_sensitive(True)
             devs = self._devices
         else:

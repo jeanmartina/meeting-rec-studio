@@ -47,7 +47,11 @@ rm -f "${BIN_DIR}/meeting-rec" "${BIN_DIR}/meeting-rec-tray" "${BIN_DIR}/meeting
 rm -f "${SHARE_DIR}/config_utils.py" \
       "${SHARE_DIR}/transcribe_worker.py" \
       "${SHARE_DIR}/clipboard_helper.py" \
-      "${SHARE_DIR}/studio_library.py"
+      "${SHARE_DIR}/studio_library.py" "${SHARE_DIR}/studio_integrations.py" \
+      "${SHARE_DIR}/ai_summarizer.py" "${SHARE_DIR}/pdf_exporter.py" \
+      "${SHARE_DIR}/gdrive_sync.py" "${SHARE_DIR}/gdrive_worker.py" \
+      "${SHARE_DIR}/plaud_importer.py"
+rm -f "${SHARE_DIR}/templates/"*.md
 
 if [[ "$PURGE_VENV" -eq 1 ]]; then
   rm -rf "${SHARE_DIR}"

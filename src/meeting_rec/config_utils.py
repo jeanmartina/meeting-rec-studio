@@ -20,6 +20,9 @@ CONFIG_PATH = STATE_DIR / "config.json"
 ACTIVE_PATH = STATE_DIR / "active.json"
 LEVELS_PATH = STATE_DIR / "levels.json"
 TRANSCRIBING_PATH = STATE_DIR / "transcribing.json"
+SUMMARIZING_PATH = STATE_DIR / "summarizing.json"
+SYNCING_PATH = STATE_DIR / "gdrive_syncing.json"
+SYNC_ERROR_PATH = STATE_DIR / "gdrive_sync_error.json"
 HISTORY_PATH = STATE_DIR / "history.jsonl"
 LOG_PATH = STATE_DIR / "meeting-rec.log"
 
@@ -36,6 +39,21 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "preferred_languages": ["pt", "en", "es", "it"],
     "sample_rate": 48000,
     "mute_warning_seconds": 6.0,
+    "auto_summarize": True,
+    "ai_provider": "codex",
+    "ai_model": "",
+    "default_meeting_template": "reuniao_executiva",
+    "default_note_template": "nota_pessoal",
+    "gdrive_enabled": False,
+    "gdrive_auto_sync": True,
+    "gdrive_sync_audio": False,
+    "gdrive_folder_id": "",
+    "gdrive_folder_name": "",
+    "gdrive_folder_path": "",
+    "gdrive_account_email": "",
+    "plaud_auto_detect": True,
+    "plaud_custom_path": "",
+    "plaud_keywords": "plaud, nicebuild",
 }
 
 
@@ -234,6 +252,8 @@ def get_latest_transcript() -> Path | None:
         return None
     candidates = []
     for path in out_dir.glob("*.md"):
+        if path.name.endswith(".summary.md"):
+            continue
         try:
             candidates.append((path.stat().st_mtime, path))
         except FileNotFoundError:

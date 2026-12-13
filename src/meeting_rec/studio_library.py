@@ -9,8 +9,9 @@ from datetime import datetime
 from pathlib import Path
 
 import config_utils as cu
+import gdrive_sync as drive
 
-AUDIO_SUFFIXES = {".mp3", ".ogg", ".flac", ".wav", ".opus", ".m4a", ".webm"}
+AUDIO_SUFFIXES = set(drive.AUDIO_SUFFIXES)
 DATE_PREFIX = re.compile(r"^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})(?:_(.*))?$")
 METADATA = re.compile(r"^- \*\*([^:*]+):\*\* (.*)$")
 
@@ -51,6 +52,10 @@ class Recording:
     languages: tuple[str, ...]
     mode: str
     keywords: str
+    summary_md: Path | None
+    summary_pdf: Path | None
+    summary_content: str
+    files: tuple[Path, ...]
 
     @property
     def transcribed(self) -> bool:
@@ -67,7 +72,9 @@ class Recording:
 
 
 def _recording(stem: str, files: list[Path], history: dict) -> Recording:
-    md = next((p for p in files if p.suffix.lower() == ".md"), None)
+    summary_md = next((p for p in files if p.name.endswith(".summary.md")), None)
+    summary_pdf = next((p for p in files if p.name.endswith(".summary.pdf")), None)
+    md = next((p for p in files if p.suffix.lower() == ".md" and p != summary_md), None)
     txt = next((p for p in files if p.suffix.lower() == ".txt"), None)
     markdown = read_text(md)
     header, rule, body = markdown.partition("\n---\n")
@@ -119,8 +126,10 @@ def _recording(stem: str, files: list[Path], history: dict) -> Recording:
     plain = read_text(txt).strip()
     if not plain and markdown:
         plain = (body if rule else markdown).replace("**", "").replace("\x60", "").strip()
-    keywords = search_key("\n".join([stem, title, mode, plain, markdown, *(p.name for p in files)]))
-    return Recording(stem, title, audio, md, txt, markdown, plain, date, duration, languages, mode, keywords)
+    summary_content = read_text(summary_md)
+    keywords = search_key("\n".join([stem, title, mode, plain, markdown, summary_content, *(p.name for p in files)]))
+    return Recording(stem, title, audio, md, txt, markdown, plain, date, duration, languages, mode, keywords,
+                     summary_md, summary_pdf, summary_content, tuple(sorted(files)))
 
 
 def read_library(directory: Path) -> list[Recording]:
@@ -128,8 +137,8 @@ def read_library(directory: Path) -> list[Recording]:
     for path in directory.iterdir():
         if path.name.startswith(".") or path.is_symlink() or not path.is_file():
             continue
-        if path.suffix.lower() in AUDIO_SUFFIXES | {".md", ".txt"}:
-            groups.setdefault(path.stem, []).append(path)
+        if path.suffix.lower() in AUDIO_SUFFIXES | {".md", ".txt"} or path.name.endswith(".summary.pdf"):
+            groups.setdefault(drive.library_stem(path), []).append(path)
     history = cu.recording_history()
     records = []
     for stem, paths in groups.items():
@@ -149,11 +158,11 @@ def rename_recording(record: Recording, requested_title: str) -> str:
     if stem == record.stem:
         return stem
 
-    paths = [p for p in (record.audio, record.markdown, record.text) if p]
+    paths = record.files
     directory = paths[0].parent
-    destinations = {p: directory / (stem + p.suffix) for p in paths}
-    with cu.state_lock("library"):
-        if any(p.stem == stem for p in directory.iterdir()):
+    destinations = {p: directory / (stem + p.name[len(record.stem):]) for p in paths}
+    with cu.state_lock("gdrive", blocking=False), cu.state_lock("library"):
+        if any(drive.library_stem(p) == stem for p in directory.iterdir()):
             raise FileExistsError("Já existe uma gravação com esse nome.")
         moved = []
         try:
@@ -173,9 +182,12 @@ def rename_recording(record: Recording, requested_title: str) -> str:
                     )
                 if old != new:
                     cu.write_text_atomic(new_md, new)
+            drive.rename_manifest(destinations)
         except (OSError, ValueError):
             for source, target in reversed(moved):
                 target.rename(source)
+            if record.markdown and "old" in locals():
+                cu.write_text_atomic(record.markdown, old)
             raise
 
     if record.audio:

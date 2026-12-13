@@ -221,6 +221,7 @@ def transcribe_file(
     model_name: str | None = None,
     metadata: dict[str, Any] | None = None,
     keep_audio_override: bool | None = None,
+    summarize_override: bool | None = None,
     send_notification: bool = True,
 ) -> dict[str, Any]:
     cfg = cu.load_config()
@@ -237,10 +238,24 @@ def transcribe_file(
     meta = metadata or {}
     mode = "note" if meta.get("mode") == "note" else "meeting"
     with cu.state_lock("transcription"):
-        return _transcribe(
+        result = _transcribe(
             audio_path, out_dir, chosen_model, multilingual, keep_audio, dual_channel,
             meta, mode, bool(cfg["copy_note_to_clipboard"]), send_notification,
         )
+        from ai_summarizer import summarize
+        from gdrive_sync import sync_if_enabled
+
+        markdown = Path(result["markdown_path"])
+        auto_summarize = cfg["auto_summarize"] if summarize_override is None else summarize_override
+        if auto_summarize and result["segment_count"]:
+            try:
+                result["summary_path"] = str(summarize(markdown))
+            except (OSError, ValueError, RuntimeError) as exc:
+                _log(f"Summary failed for {markdown.name}: {exc}")
+                if send_notification:
+                    cu.notify("Não foi possível gerar o resumo", str(exc), "dialog-warning")
+        sync_if_enabled(markdown.parent, markdown.stem)
+        return result
 
 
 def _transcribe(
@@ -438,6 +453,8 @@ def main() -> int:
     parser.add_argument("--dual-channel", action="store_true", help="Force L/R speaker separation")
     parser.add_argument("--meta-json", type=str, default=None, help="JSON metadata from recorder")
     parser.add_argument("--no-notify", action="store_true")
+    parser.add_argument("--keep-audio", action="store_true", default=None)
+    parser.add_argument("--summarize", action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args()
 
     dual: bool | None = None
@@ -453,6 +470,8 @@ def main() -> int:
         dual_channel=dual,
         model_name=args.model,
         metadata=meta,
+        keep_audio_override=args.keep_audio,
+        summarize_override=args.summarize,
         send_notification=not args.no_notify,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
