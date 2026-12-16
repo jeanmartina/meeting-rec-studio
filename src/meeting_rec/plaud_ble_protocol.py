@@ -35,6 +35,8 @@ SERIAL_CHECK = 2
 RECORDINGS = 26
 TRANSFER_START = 28
 TRANSFER_TAIL = 29
+TRANSFER_STOP = 29
+TRANSFER_STOP_RSP = 30
 RSA_SIGNATURE = 0xFE10
 RSA_PAIR_REQUEST = 0xFE11
 RSA_SECRET = 0xFE12
@@ -203,18 +205,34 @@ class ReadSession:
             if len(result) > total:
                 raise PlaudError("A lista de gravações mudou durante a leitura.")
 
-    async def download(self, recording: Recording, target) -> None:
-        await self._send(command(TRANSFER_START, struct.pack("<III", recording.id, 0, recording.size)))
+    def _drain_queue(self) -> None:
+        while not self.queue.empty():
+            try:
+                self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    async def _stop_transfer(self) -> None:
+        try:
+            await self._send(command(TRANSFER_STOP))
+            await self._reply({TRANSFER_STOP_RSP}, time.monotonic() + 5)
+        except (TimeoutError, PlaudError, OSError):
+            pass
+        self._drain_queue()
+
+    async def _download_range(self, recording: Recording, offset: int, target) -> tuple[int, bool]:
+        """Request bytes from `offset` to `recording.size`. Returns (new_offset, finished)."""
+        self._drain_queue()
+        await self._send(command(TRANSFER_START, struct.pack("<III", recording.id, offset, recording.size)))
         head = await self._reply({TRANSFER_START}, time.monotonic() + 15)
         if len(head) < 7 or struct.unpack_from("<I", head, 3)[0] != recording.id or (len(head) >= 8 and head[7]):
             raise PlaudError("O Plaud recusou a transferência desta gravação.")
-        offset = 0
         deadline = time.monotonic() + 20
         while True:
             packet = await self._receive(deadline)
             if command_id(packet) == TRANSFER_TAIL and len(packet) >= 9:
                 if struct.unpack_from("<I", packet, 3)[0] == recording.id:
-                    break
+                    return offset, True
             if packet[0] != 2:
                 continue
             if len(packet) < 10:
@@ -223,18 +241,46 @@ class ReadSession:
             if item != recording.id:
                 continue
             if position == 0xFFFFFFFF:
-                if packet[10:] != b"\x01":
-                    raise PlaudError("O dispositivo encerrou a transferência com erro.")
-                break
-            data = packet[10:]
-            if not length or len(data) != length or position != offset or offset + length > recording.size:
+                # End-of-stream marker: firmware may send 10 bytes ([02][sid][FFFFFFFF][code])
+                # or 11 bytes ([02][sid][FFFFFFFF][len][code]). Completeness is verified by byte count.
+                return offset, True
+            data = packet[10:10 + length]
+            if not length or len(data) != length:
                 raise PlaudError(f"Transferência interrompida no byte {offset} da gravação. Tente novamente.")
+            if position < offset:
+                continue
+            if position > offset:
+                return offset, False
+            if offset + length > recording.size:
+                raise PlaudError(f"Transferência excedeu o tamanho esperado ({recording.size} bytes).")
             target.write(data)
             offset += length
             deadline = time.monotonic() + 20
-        if offset != recording.size or offset == 0:
-            raise PlaudError(f"Transferência incompleta ({offset} de {recording.size} bytes). Tente novamente.")
-        target.seek(0)
+
+    async def download(self, recording: Recording, target) -> None:
+        if recording.size <= 0:
+            raise PlaudError("O Plaud informou uma gravação vazia.")
+        offset = 0
+        restarts = 0
+        progress_at_restart = 0
+        while True:
+            try:
+                offset, finished = await self._download_range(recording, offset, target)
+            except TimeoutError:
+                finished = False
+            if finished and offset == recording.size:
+                target.seek(0)
+                return
+            if offset > recording.size:
+                raise PlaudError(f"Transferência excedeu o tamanho esperado ({recording.size} bytes).")
+            if offset > progress_at_restart:
+                restarts = 0
+                progress_at_restart = offset
+            restarts += 1
+            if restarts > 3:
+                await self._stop_transfer()
+                raise PlaudError(f"Transferência incompleta ({offset} de {recording.size} bytes). Tente novamente.")
+            await self._stop_transfer()
 
 
 def decrypt_payload(source, target, rsa_key) -> None:

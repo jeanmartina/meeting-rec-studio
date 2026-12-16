@@ -55,9 +55,11 @@ class FakeClient:
 
 
 class FakeRecorder(FakeClient):
-    def __init__(self, key, audio):
+    def __init__(self, key, audio, *, short_end_marker=False, drop_once_at=None):
         super().__init__()
         self.audio = audio
+        self.short_end_marker = short_end_marker
+        self.drop_once_at = drop_once_at
         self.sent = []
         self.counter = 20
         self.nonce, self.aad = b"N" * 12, b"A" * 12
@@ -91,12 +93,24 @@ class FakeRecorder(FakeClient):
             self.send(protocol.command(26, struct.pack("<IHHIIBB", 1700000000, 1, 0,
                                                         RECORDING_ID, len(self.audio), 0, 0)))
         elif self.sent[-1] == protocol.TRANSFER_START:
-            assert struct.unpack("<III", raw[7:]) == (RECORDING_ID, 0, len(self.audio))
+            sid, start, end = struct.unpack("<III", raw[7:])
+            assert (sid, end) == (RECORDING_ID, len(self.audio))
             self.send(protocol.command(28, struct.pack("<IB", RECORDING_ID, 0)))
-            for offset in range(0, len(self.audio), 100):
+            for offset in range(start, len(self.audio), 100):
+                if self.drop_once_at is not None and offset == self.drop_once_at:
+                    self.drop_once_at = None
+                    continue
                 payload = self.audio[offset:offset + 100]
                 self.send(struct.pack("<BIIB", 2, RECORDING_ID, offset, len(payload)) + payload)
-            self.send(struct.pack("<BIIBB", 2, RECORDING_ID, 0xFFFFFFFF, 1, 1))
+                if offset == start and start == 0:
+                    # Send a harmless duplicate chunk to verify deduplication.
+                    self.send(struct.pack("<BIIB", 2, RECORDING_ID, offset, len(payload)) + payload)
+            if self.short_end_marker:
+                self.send(struct.pack("<BIIB", 2, RECORDING_ID, 0xFFFFFFFF, 1))
+            else:
+                self.send(struct.pack("<BIIBB", 2, RECORDING_ID, 0xFFFFFFFF, 1, 1))
+        elif self.sent[-1] == protocol.TRANSFER_STOP:
+            self.send(protocol.command(protocol.TRANSFER_STOP_RSP))
         else:
             raise AssertionError("Unexpected command sent to simulated recorder")
 
@@ -184,6 +198,34 @@ class PlaudBLETests(LocalFixture):
         self.assertNotIn(protocol.TRANSFER_START, connections[-1].sent)
         self.assertNotIn(30, connections[1].sent)
         self.assertEqual(len(list(self.output.iterdir())), 1)
+
+    def test_short_end_marker_and_gap_resume(self):
+        key = self.identity()
+        plain = io.BytesIO()
+        protocol.wrap_mono_opus(io.BytesIO(b"\xb8" + b"\0" * 79), plain)
+        audio = plain.getvalue()
+        header = bytearray(512)
+        struct.pack_into("<8sHH", header, 0, b"PLAUD.AI", 1, 512)
+        header[128:144] = struct.pack("<I", 1) + b"N" * 12
+        content_key = b"Z" * 32
+        header[256:512] = key.public_key().encrypt(content_key, padding.PKCS1v15())
+        stream = Cipher(algorithms.ChaCha20(content_key, bytes(header[128:144])), None).encryptor()
+        wire_audio = bytes(header) + stream.update(audio) + stream.finalize()
+
+        clients = []
+
+        def factory(*_args, **_kwargs):
+            client = FakeRecorder(key, wire_audio, short_end_marker=True, drop_once_at=200)
+            clients.append(client)
+            return client
+
+        result = asyncio.run(worker.transfer(MAC, [RECORDING_ID], self.output, client_factory=factory))
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(len(result["paths"]), 1)
+        self.assertEqual((self.output / result["paths"][0]).read_bytes(), audio)
+        self.assertIn(protocol.TRANSFER_STOP, clients[0].sent)
+        self.assertEqual(clients[0].sent.count(protocol.TRANSFER_START), 2)
+        self.assertNotIn(30, clients[0].sent)
 
     def test_crypto_rejects_tampering_and_replay(self):
         aead = ChaCha20Poly1305(b"K" * 32)
