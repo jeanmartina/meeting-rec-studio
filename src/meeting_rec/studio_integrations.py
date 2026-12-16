@@ -13,6 +13,7 @@ import ai_summarizer as ai
 import config_utils as cu
 import gdrive_sync as drive
 import plaud_importer as plaud
+from studio_library import folder_path
 
 RECORDER = str(cu.HOME / ".local/bin/meeting-rec")
 
@@ -698,6 +699,8 @@ class StudioIntegrations:
         scroll.add(listing)
         transcribe = Gtk.CheckButton(label="Transcrever automaticamente", active=True)
         summarize = Gtk.CheckButton(label="Gerar resumo após transcrever", active=cfg["auto_summarize"])
+        delete_after = Gtk.CheckButton(label="Apagar do Plaud após baixar e validar")
+        destination = self.folder_choices(self.active_folder())
         transcribe.connect("toggled", lambda widget: summarize.set_sensitive(widget.get_active()))
         actions = Gtk.Box(spacing=6)
         checks = []
@@ -713,7 +716,11 @@ class StudioIntegrations:
             devices.set_sensitive(not busy)
             for control in (save, inspect, keys, list_button):
                 control.set_sensitive(selected and not busy)
-            pull.set_sensitive(not busy and any(check.get_active() for _, check in checks))
+            has_selection = any(check.get_active() for _, check in checks)
+            pull.set_sensitive(selected and not busy and has_selection)
+            erase.set_sensitive(selected and not busy and has_selection)
+            destination.set_sensitive(not busy)
+            delete_after.set_sensitive(not busy)
 
         def clear_recordings():
             for child in listing.get_children():
@@ -727,7 +734,7 @@ class StudioIntegrations:
             inspected.clear()
             enabled()
 
-        def perform(work, callback, message):
+        def perform(work, callback, message, prefix=""):
             nonlocal busy
             if busy:
                 return
@@ -740,18 +747,18 @@ class StudioIntegrations:
                 if closed:
                     return
                 busy = False
-                status.set_text(error or (result or {}).get("message", ""))
+                status.set_text("\n".join(filter(None, [prefix, error or (result or {}).get("message", "")])))
                 if not error and result["status"] == "ok":
                     callback(result)
                 enabled()
 
             self.background(work, finish)
 
-        def request(operation, callback, message, *extra, context=None):
+        def request(operation, callback, message, *extra, context=None, prefix=""):
             address = devices.get_active_id()
             if address:
                 perform(lambda: plaud.call_ble(operation, "--address", address, *extra, context=context),
-                        callback, message)
+                        callback, message, prefix)
 
         def scan(_widget=None):
             def scanned(result):
@@ -801,7 +808,7 @@ class StudioIntegrations:
                 request("import-key", lambda _: status.set_text("Credenciais locais validadas e salvas."),
                         "Validando credenciais…", "--path", path, context=context)
 
-        def list_recordings(_widget):
+        def list_recordings(_widget=None, *, report=""):
             clear_recordings()
 
             def render(result):
@@ -809,31 +816,72 @@ class StudioIntegrations:
                     stamp = datetime.fromtimestamp(recording["id"]).strftime("%d/%m/%Y %H:%M")
                     suffix = " · Importado" if recording["imported"] else ""
                     check = Gtk.CheckButton(label=f"{stamp} · {GLib.format_size(recording['size'])}{suffix}")
-                    check.set_sensitive(not recording["imported"])
                     check.connect("toggled", lambda _: enabled())
-                    checks.append((recording["id"], check))
+                    checks.append((recording, check))
                     add(listing, check)
                 listing.show_all()
-                status.set_text(f"{len(checks)} gravação(ões) no aparelho.")
+                status.set_text("\n".join(filter(None, [report, f"{len(checks)} gravação(ões) no aparelho."])))
 
-            request("list", render, "Consultando as gravações no Plaud…")
+            request("list", render, "Consultando as gravações no Plaud…", prefix=report)
+
+        def deletion_report(result):
+            deleted = result.get("deleted", [])
+            failed = result.get("failed", [])
+            kept = result.get("kept", [])
+            return [
+                f"{len(deleted)} apagada(s) do Plaud. {len(failed)} sem exclusão confirmada.",
+                *([f"IDs sem exclusão confirmada: {', '.join(map(str, failed))}."] if failed else []),
+                *([f"{len(kept)} já importada(s), mantida(s) no Plaud."] if kept else []),
+            ]
+
+        def delete_selected(_widget):
+            selected = [recording for recording, check in checks if check.get_active()]
+            if not selected:
+                return
+            unimported = sum(not recording["imported"] for recording in selected)
+            confirm = Gtk.MessageDialog(transient_for=dialog, modal=True, message_type=Gtk.MessageType.WARNING,
+                                        text=f"Apagar permanentemente {len(selected)} gravação(ões) do Plaud?",
+                                        secondary_text=(f"⚠️ {unimported} gravação(ões) ainda não foi/foram importada(s)."
+                                                        if unimported else "A exclusão no aparelho é permanente."))
+            confirm.add_button("Cancelar", Gtk.ResponseType.CANCEL)
+            delete_button = confirm.add_button("Apagar do Plaud", Gtk.ResponseType.OK)
+            delete_button.get_style_context().add_class("destructive-action")
+            confirm.set_default_response(Gtk.ResponseType.CANCEL)
+            contents = Gtk.ScrolledWindow(min_content_height=95)
+            contents.add(title("\n".join(
+                f"{datetime.fromtimestamp(item['id']):%d/%m/%Y %H:%M:%S} · ID {item['id']}"
+                + (" · Ainda não importada" if not item["imported"] else "")
+                for item in selected
+            )))
+            confirm.get_message_area().pack_start(contents, True, True, 0)
+            confirm.show_all()
+            accepted = confirm.run() == Gtk.ResponseType.OK
+            confirm.destroy()
+            if accepted:
+                request("delete", lambda result: list_recordings(
+                    report="\n".join([*deletion_report(result), *result["errors"]])),
+                    "Apagando gravações do Plaud…", "--ids", *[str(item["id"]) for item in selected])
 
         def download(_widget):
             address = devices.get_active_id()
-            ids = [str(key) for key, check in checks if check.get_active() and check.get_sensitive()]
-            directory = Path(cu.load_config()["output_dir"]).expanduser().resolve()
+            ids = [str(item["id"]) for item, check in checks if check.get_active()]
+            root = Path(cu.load_config()["output_dir"]).expanduser().resolve()
+            folder = self.chosen_folder(destination)
             should_transcribe, should_summarize = transcribe.get_active(), summarize.get_active()
+            should_delete = delete_after.get_active()
 
             def work():
-                result = plaud.call_ble("pull", "--address", address, "--output-dir", str(directory), "--ids", *ids)
+                directory = folder_path(root, folder) if folder else root
+                flags = ["--delete-after-pull"] if should_delete else []
+                result = plaud.call_ble("pull", "--address", address, "--output-dir", str(directory), "--ids", *ids, *flags)
                 return plaud.finish_ble_imports(result, directory, should_transcribe, should_summarize)
 
             def finished(result):
                 self._queue_scan()
-                clear_recordings()
                 message = (f"{len(result['paths'])} áudio(s) importado(s). "
                            f"{result['skipped']} já importado(s).")
-                status.set_text("\n".join([message, *result.get("errors", [])]))
+                report = deletion_report(result) if should_delete else []
+                list_recordings(report="\n".join([message, *report, *result.get("errors", [])]))
 
             if ids:
                 perform(work, finished, "Importando gravações do Plaud…")
@@ -844,6 +892,7 @@ class StudioIntegrations:
         keys = button("Importar credenciais locais…", import_keys)
         list_button = button("Listar gravações", list_recordings)
         pull = button("Baixar selecionadas", download)
+        erase = button("🗑️ Apagar do Plaud", delete_selected)
         if saved:
             devices.append(saved, f"{saved} · aparelho padrão")
             devices.set_active(0)
@@ -851,7 +900,9 @@ class StudioIntegrations:
         add(actions, save, inspect, keys, list_button)
         add(box, heading, tip, scan_button, devices, actions, status, details)
         box.pack_start(scroll, True, True, 0)
-        add(box, transcribe, summarize, pull)
+        operations = Gtk.Box(spacing=8)
+        add(operations, pull, erase)
+        add(box, title("Pasta de destino"), destination, transcribe, summarize, delete_after, operations)
         if folder_mounts:
             dialog.add_button("Pastas Plaud detectadas…", Gtk.ResponseType.YES)
         enabled()
@@ -881,19 +932,22 @@ class StudioIntegrations:
             choices.append((item, check))
         transcribe = Gtk.CheckButton(label="Transcrever automaticamente", active=True)
         summarize = Gtk.CheckButton(label="Gerar resumo após transcrever", active=True)
+        destination = self.folder_choices(self.active_folder())
         transcribe.connect("toggled", lambda control: summarize.set_sensitive(control.get_active()))
-        add(box, transcribe, summarize)
+        add(box, title("Pasta de destino"), destination, transcribe, summarize)
         dialog.show_all()
         accepted = dialog.run() == Gtk.ResponseType.OK
         selected = [item for item, check in choices if check.get_active()]
         should_transcribe, should_summarize = transcribe.get_active(), summarize.get_active()
+        folder = self.chosen_folder(destination)
         dialog.destroy()
         if not accepted or not selected:
             return
-        directory = Path(cu.load_config()["output_dir"]).expanduser().resolve()
+        root = Path(cu.load_config()["output_dir"]).expanduser().resolve()
         self.plaud_button.set_sensitive(False)
 
         def run():
+            directory = folder_path(root, folder) if folder else root
             paths, errors = plaud.copy_recordings(selected, directory)
             if should_transcribe:
                 errors.extend(plaud.transcribe_imports(paths, directory, should_summarize))

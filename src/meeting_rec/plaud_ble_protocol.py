@@ -37,6 +37,8 @@ TRANSFER_START = 28
 TRANSFER_TAIL = 29
 TRANSFER_STOP = 29
 TRANSFER_STOP_RSP = 30
+DELETE_FILE = 30
+DELETE_FILE_RSP = 31
 RSA_SIGNATURE = 0xFE10
 RSA_PAIR_REQUEST = 0xFE11
 RSA_SECRET = 0xFE12
@@ -205,6 +207,18 @@ class ReadSession:
             if len(result) > total:
                 raise PlaudError("A lista de gravações mudou durante a leitura.")
 
+    async def delete_recording(self, recording_id: int) -> None:
+        if self.cipher is None:
+            raise PlaudError("Autentique o Plaud antes de apagar gravações.")
+        await self._send(command(DELETE_FILE, struct.pack("<I", recording_id)))
+        response = await self._reply({DELETE_FILE_RSP}, time.monotonic() + 15)
+        if len(response) < 8:
+            raise PlaudError("Resposta de exclusão truncada.")
+        if response[7]:
+            raise PlaudError(f"O Plaud recusou a exclusão (status {response[7]}).")
+        if struct.unpack_from("<I", response, 3)[0] != recording_id:
+            raise PlaudError("Resposta de exclusão para outra gravação.")
+
     def _drain_queue(self) -> None:
         while not self.queue.empty():
             try:
@@ -313,17 +327,60 @@ def decrypt_payload(source, target, rsa_key) -> None:
     target.seek(0)
 
 
+def _ogg_crc_table() -> tuple[int, ...]:
+    table = []
+    for value in range(256):
+        crc = value << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ (0x04C11DB7 if crc & 0x80000000 else 0)) & 0xFFFFFFFF
+        table.append(crc)
+    return tuple(table)
+
+
+OGG_CRC_TABLE = _ogg_crc_table()
+
+
+def _ogg_crc(page: bytes) -> int:
+    crc = 0
+    for value in page:
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ OGG_CRC_TABLE[(crc >> 24) ^ value]
+    return crc
+
+
 def ogg_page(packets: list[bytes], index: int, flags: int, granule: int) -> bytes:
     # Each supported Opus packet, or header packet, fits in one lacing value.
     header = struct.pack("<4sBBQIIIB", b"OggS", 0, flags, granule, 0x504C4144, index, 0, len(packets))
     page = bytearray(header + bytes(map(len, packets)) + b"".join(packets))
-    crc = 0
-    for value in page:
-        crc ^= value << 24
-        for _ in range(8):
-            crc = ((crc << 1) ^ (0x04C11DB7 if crc & 0x80000000 else 0)) & 0xFFFFFFFF
-    struct.pack_into("<I", page, 22, crc)
+    struct.pack_into("<I", page, 22, _ogg_crc(page))
     return bytes(page)
+
+
+def validate_ogg(audio) -> None:
+    """Check container integrity before allowing a device copy to be removed."""
+    audio.seek(0)
+    serial = None
+    index = 0
+    end = False
+    granule = 0
+    while header := audio.read(27):
+        if len(header) != 27 or not header.startswith(b"OggS\0") or end:
+            raise PlaudError("Cabeçalho Ogg inválido.")
+        flags, granule, page_serial, page_index, checksum, count = struct.unpack_from("<BQIIIB", header, 5)
+        lacing = audio.read(count)
+        body = audio.read(sum(lacing))
+        if len(lacing) != count or len(body) != sum(lacing):
+            raise PlaudError("Página Ogg truncada.")
+        if index == 0:
+            serial = page_serial
+            if not flags & 2 or not body.startswith(b"OpusHead"):
+                raise PlaudError("Cabeçalho Opus ausente.")
+        if (page_serial != serial or page_index != index
+                or _ogg_crc(header[:22] + b"\0" * 4 + header[26:] + lacing + body) != checksum):
+            raise PlaudError("A sequência ou a soma de verificação Ogg é inválida.")
+        index += 1
+        end = bool(flags & 4)
+    if not end or index < 3 or not 0 < granule < 0xFFFFFFFFFFFFFFFF:
+        raise PlaudError("O áudio Ogg não tem um final completo.")
 
 
 def wrap_mono_opus(source, target) -> None:

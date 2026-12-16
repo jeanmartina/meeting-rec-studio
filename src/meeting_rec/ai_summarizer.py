@@ -276,7 +276,9 @@ def resolve_transcript(path: Path) -> Path:
     path = path.expanduser().resolve()
     if path.suffix.lower() in {".md", ".txt"} and not path.name.endswith(SUMMARY_SUFFIX):
         return path
-    for parent in (path.parent, Path(cu.load_config()["output_dir"]).expanduser()):
+    root = Path(cu.load_config()["output_dir"]).expanduser().resolve()
+    parents = (path.parent,) if path.is_relative_to(root) else (path.parent, root)
+    for parent in parents:
         for suffix in (".md", ".txt"):
             candidate = parent / f"{path.stem}{suffix}"
             if candidate.is_file():
@@ -286,6 +288,9 @@ def resolve_transcript(path: Path) -> Path:
 
 def summarize(path: Path, template_id: str | None = None, provider: str | None = None, *,
               model: str | None = None, effort: str | None = None) -> Path:
+    from gdrive_sync import relative_stem
+    from studio_library import clean_summary_title, speech_title, stem_title, summary_title, title_metadata, with_title
+
     path = resolve_transcript(path)
     cfg = cu.load_config()
     provider = provider or cfg["ai_provider"]
@@ -296,12 +301,19 @@ def summarize(path: Path, template_id: str | None = None, provider: str | None =
         cfg["ai_effort"] if effort is None else effort)
     output = path.with_name(path.stem + SUMMARY_SUFFIX)
     with cu.state_lock("summary"):
-        cu.write_json_atomic(cu.SUMMARIZING_PATH, {"pid": os.getpid(), "stem": path.stem})
+        directory = Path(cfg["output_dir"]).expanduser()
+        cu.write_json_atomic(cu.SUMMARIZING_PATH, {"pid": os.getpid(), "stem": relative_stem(path, directory)})
         try:
             source = path.read_text(encoding="utf-8-sig")
+            markdown = path if path.suffix.lower() == ".md" else path.with_suffix(".md")
+            markdown_source = source if markdown == path else None
+            if markdown_source is None and markdown.is_file() and not markdown.is_symlink():
+                markdown_source = markdown.read_text(encoding="utf-8-sig")
             header, sep, body = source.partition("\n---\n")
-            metadata = dict(META.findall(header))
-            text = (body if sep and metadata else source).strip()
+            source_metadata = dict(META.findall(header))
+            metadata = dict(META.findall(markdown_source.partition("\n---\n")[0])) if (
+                markdown_source is not None) else source_metadata
+            text = (body if sep and source_metadata else source).strip()
             if not text or "Nenhuma fala detectada na gravação." in text and len(text) < 90:
                 raise ValueError("A transcrição não contém fala para resumir.")
             template_id = template_id or cfg["default_note_template" if metadata.get("Modo") == "Nota Rápida"
@@ -342,6 +354,8 @@ def summarize(path: Path, template_id: str | None = None, provider: str | None =
 
             result = ask(
                 'Use o template em cada versão. Escreva cabeçalhos Markdown de nível 3 ou inferior. '
+                'Escolha um título descritivo em PT-BR de até 55 caracteres sobre o assunto principal. '
+                'Evite prefixos como Resumo, Resumo Executivo ou Resumo em Português. '
                 'Retorne {"title":"título em português","languages":["pt"],'
                 '"language_names":{"pt":"Português"},"pt":"Markdown PT-BR",'
                 '"original":{"en":"Markdown em inglês"}}. Liste todos os idiomas ISO 639 detectados '
@@ -366,9 +380,15 @@ def summarize(path: Path, template_id: str | None = None, provider: str | None =
                 candidate = (reported.get(code) if isinstance(reported, dict) else None)
                 name = " ".join(candidate.split())[:60] if isinstance(candidate, str) else ""
                 names[code] = LANGUAGE_NAMES.get(code) or name or code.upper()
-            title = " ".join(str(result.get("title") or path.stem).splitlines()).strip()
+            proposed = result.get("title")
+            title = (clean_summary_title(proposed) if isinstance(proposed, str) else "")
+            title = title or summary_title(pt) or speech_title(text) or "Assuntos da gravação"
+            current, manual, _ = title_metadata(path.parent, path.stem, markdown_source or source)
+            if manual:
+                title = current or stem_title(path.stem) or title
             info = {
-                "Título": title, "Data": metadata.get("Data", ""), "Duração": metadata.get("Duração", ""),
+                "Título": title, "Data": metadata.get("Data da gravação", metadata.get("Data", "")),
+                "Duração": metadata.get("Duração", ""),
                 "Template": template_id, "Provedor IA": PROVIDERS[provider],
                 "Idioma(s) da reunião": ", ".join(names.values()), "Bilingual": "Sim" if foreign else "Não",
                 "Gerado em": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -382,6 +402,10 @@ def summarize(path: Path, template_id: str | None = None, provider: str | None =
                         lines += [f"### {language}", ""]
                     lines += [original[code].strip(), ""]
             cu.write_text_atomic(output, "\n".join(lines).rstrip() + "\n")
+            if markdown_source is not None:
+                transcript = with_title(markdown_source, title, manual=manual, origin="resumo")
+                if transcript != markdown_source:
+                    cu.write_text_atomic(markdown, transcript)
         finally:
             cu.SUMMARIZING_PATH.unlink(missing_ok=True)
     return output

@@ -20,7 +20,11 @@ RECORDER = str(Path.home() / ".local/bin/meeting-rec")
 sys.path.insert(0, str(SHARE_DIR))
 
 import config_utils as cu
-from studio_library import AUDIO_SUFFIXES, METADATA, Recording, duration_label, read_library, rename_recording, search_key
+from studio_library import (
+    AUDIO_SUFFIXES, METADATA, Recording, create_folder, date_group, delete_folder, duration_label,
+    folder_path, list_folders, move_recording, read_library, rename_folder, rename_recording, search_key,
+    sort_recordings,
+)
 from studio_integrations import StudioIntegrations, page
 
 CSS = b"""
@@ -115,6 +119,8 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
         self.query: list[str] = []
         self.directory: Path | None = None
         self.library_monitor = None
+        self.folder_monitors = {}
+        self.folders = []
         self.pending_scan = False
         self.scanning = False
         self.scan_source = 0
@@ -209,10 +215,36 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
         self.search = Gtk.SearchEntry(placeholder_text="Buscar título ou texto…")
         self.search.connect("changed", self._search_changed)
         header.pack_start(self.search, False, False, 0)
+        self.folder_select = combo((("all", "📂 Todas"), ("root", "📄 Sem pasta")), "all")
+        self.folder_select.set_tooltip_text("Filtrar por pasta")
+        self.folder_select.connect("changed", self._folder_changed)
+        folders = Gtk.Box(spacing=4)
+        folders.pack_start(self.folder_select, True, True, 0)
+        menu = Gtk.Menu()
+        for action, name in (("create", "➕ Nova pasta"), ("rename", "✏️ Renomear pasta"),
+                             ("delete", "🗑️ Remover pasta")):
+            item = Gtk.MenuItem(label=name)
+            item.connect("activate", lambda _, action=action: self._manage_folder(action))
+            menu.append(item)
+            if action == "rename":
+                self.rename_folder_item = item
+            elif action == "delete":
+                self.delete_folder_item = item
+        menu.show_all()
+        menu_button = Gtk.MenuButton(popup=menu, tooltip_text="Gerenciar pastas")
+        menu_button.add(Gtk.Image.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.BUTTON))
+        folders.pack_end(menu_button, False, False, 0)
+        header.pack_start(folders, False, False, 0)
+        self.sort_select = combo((("recent", "Mais recentes (por data)"), ("oldest", "Mais antigas (por data)"),
+                                  ("title", "Título (A–Z)"), ("duration", "Duração")), "recent")
+        self.sort_select.set_tooltip_text("Ordenar gravações")
+        self.sort_select.connect("changed", lambda _: self._render_rows())
+        header.pack_start(self.sort_select, False, False, 0)
         pane.pack_start(header, False, False, 0)
 
         self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.listbox.set_filter_func(self._matches)
+        self.listbox.set_header_func(self._date_header)
         self.listbox.connect("row-selected", self._item_selected)
         self.library_empty = label("", "subtle")
         self.library_empty.set_margin_start(12)
@@ -220,6 +252,7 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
         scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
         scroll.add(self.listbox)
         pane.pack_start(scroll, True, True, 0)
+        self._folder_action_state()
 
     def _build_viewer(self) -> None:
         pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=16)
@@ -251,9 +284,10 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
         self.play_button = button("Ouvir áudio", "media-playback-start-symbolic", self._play)
         self.transcribe_button = button("Retranscrever", "view-refresh-symbolic", self._retranscribe)
         self.rename_button = button("Renomear", "document-edit-symbolic", self._rename)
+        self.move_button = button("📁 Mover para pasta…", "folder-symbolic", self._move)
         self.delete_audio_button = button("Apagar só áudio", "edit-clear-symbolic", lambda _: self._delete(False))
         self.delete_all_button = button("Apagar tudo", "user-trash-symbolic", lambda _: self._delete(True))
-        for item in (self.play_button, self.transcribe_button, self.rename_button,
+        for item in (self.play_button, self.transcribe_button, self.rename_button, self.move_button,
                      self.delete_audio_button, self.delete_all_button):
             actions.add(item)
         document.pack_start(actions, False, False, 0)
@@ -296,8 +330,9 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
                                        cu.STATE_DIR / "gdrive_sync_state.json"}):
                 return
             self.refresh_integrations()
-        elif not any(path.suffix.lower() in AUDIO_SUFFIXES | {".md", ".txt"} or
-                     path.name.endswith(".summary.pdf") for path in paths):
+        elif not any(not path.name.startswith(".") and (
+                monitor == self.library_monitor or path.suffix.lower() in AUDIO_SUFFIXES | {".md", ".txt"}
+                or path.name.endswith((".summary.pdf", ".title.json"))) for path in paths):
             return
         self._queue_scan()
 
@@ -323,45 +358,43 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
                 return GLib.SOURCE_REMOVE
             if self.library_monitor:
                 self.library_monitor.cancel()
+            for monitor in self.folder_monitors.values():
+                monitor.cancel()
+            self.folder_monitors.clear()
             self.directory, self.library_monitor = directory, monitor
         self.scanning = True
 
         def work() -> None:
             try:
-                records, error = read_library(directory), ""
+                records, folders, error = read_library(directory), list_folders(directory), ""
             except (OSError, ValueError) as exc:
-                records, error = [], str(exc)
-            GLib.idle_add(self._update_library, records, error)
+                records, folders, error = [], [], str(exc)
+            GLib.idle_add(self._update_library, records, folders, error)
 
         threading.Thread(target=work, daemon=True).start()
         return GLib.SOURCE_REMOVE
 
-    def _update_library(self, records: list[Recording], error: str) -> bool:
+    def _update_library(self, records: list[Recording], folders: list[str], error: str) -> bool:
         self.scanning = False
         if self.closed:
             return GLib.SOURCE_REMOVE
         if error:
             self.library_empty.set_text(error)
-        elif records != self.records:
-            self.records = records
-            self.listbox.handler_block_by_func(self._item_selected)
-            for child in self.listbox.get_children():
-                self.listbox.remove(child)
-            for record in records:
-                row = Gtk.ListBoxRow()
-                row.record = record
-                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin=10)
-                box.pack_start(label(record.title, "row-title"), False, False, 0)
-                details = " · ".join(filter(None, [record.search_label, record.duration, " ".join(record.languages)]))
-                box.pack_start(label(details, "subtle"), False, False, 0)
-                row.status = label("", "subtle")
-                box.pack_start(row.status, False, False, 0)
-                row.add(box)
-                self.listbox.add(row)
-                row.show_all()
-            self.listbox.handler_unblock_by_func(self._item_selected)
-            self._select_visible(self.preferred_stem)
-        if not error:
+        else:
+            for name in self.folder_monitors.keys() - set(folders):
+                self.folder_monitors.pop(name).cancel()
+            for name in set(folders) - self.folder_monitors.keys():
+                try:
+                    self.folder_monitors[name] = self._monitor(folder_path(self.directory, name))
+                except (ValueError, GLib.Error):
+                    continue
+                # Catch writes between the initial read and monitor attachment.
+                self.pending_scan = True
+            if records != self.records or folders != self.folders:
+                self.folders = folders
+                self.records = records
+                self._refresh_folders()
+                self._render_rows()
             self._empty_label()
         self._refresh_status()
         if self.pending_scan:
@@ -369,11 +402,137 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
             self._queue_scan()
         return GLib.SOURCE_REMOVE
 
+    def _date_header(self, row, previous, *_args):
+        group = date_group(row.record.date)
+        order = self.sort_select.get_active_id()
+        if order in {"recent", "oldest"} and (previous is None or date_group(previous.record.date) != group):
+            header = label(group, "section-title")
+            header.set_margin_start(10)
+            header.set_margin_top(9)
+            row.set_header(header)
+        else:
+            row.set_header(None)
+
+    def _render_rows(self):
+        self.listbox.handler_block_by_func(self._item_selected)
+        for child in self.listbox.get_children():
+            self.listbox.remove(child)
+        for record in sort_recordings(self.records, self.sort_select.get_active_id()):
+            row = Gtk.ListBoxRow()
+            row.record = record
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin=10)
+            heading = label(record.title, "row-title")
+            heading.set_tooltip_text(record.title)
+            box.pack_start(heading, False, False, 0)
+            row.details = label("", "subtle")
+            box.pack_start(row.details, False, False, 0)
+            row.status = label("", "subtle")
+            box.pack_start(row.status, False, False, 0)
+            row.add(box)
+            self.listbox.add(row)
+            row.show_all()
+        self.listbox.handler_unblock_by_func(self._item_selected)
+        self._select_visible(self.preferred_stem)
+        self._refresh_status()
+
+    def active_folder(self):
+        return self.chosen_folder(self.folder_select)
+
+    def folder_choices(self, selected):
+        return combo((("root", "📄 Sem pasta"), *((f"folder:{name}", name) for name in self.folders)),
+                     f"folder:{selected}" if selected else "root")
+
+    @staticmethod
+    def chosen_folder(control):
+        key = control.get_active_id() or "root"
+        return key.removeprefix("folder:") if key.startswith("folder:") else ""
+
+    def _refresh_folders(self, selected=None):
+        counts = dict.fromkeys(["", *self.folders], 0)
+        for record in self.records:
+            counts[record.folder] = counts.get(record.folder, 0) + 1
+        control = self.folder_select
+        selected = selected or control.get_active_id()
+        control.handler_block_by_func(self._folder_changed)
+        control.remove_all()
+        control.append("all", f"📂 Todas ({len(self.records)})")
+        control.append("root", f"📄 Sem pasta ({counts['']})")
+        for name in self.folders:
+            control.append(f"folder:{name}", f"{name} ({counts[name]})")
+        if not selected or not control.set_active_id(selected):
+            control.set_active_id("all")
+        control.handler_unblock_by_func(self._folder_changed)
+        self._folder_action_state()
+
+    def _folder_action_state(self):
+        enabled = bool(self.active_folder())
+        self.rename_folder_item.set_sensitive(enabled)
+        self.delete_folder_item.set_sensitive(enabled)
+
+    def _folder_changed(self, _control):
+        self._folder_action_state()
+        self.listbox.invalidate_filter()
+        self._select_visible(self.preferred_stem)
+        self._refresh_status()
+
+    def _manage_folder(self, action):
+        root = self.directory
+        if root is None:
+            return
+        current = self.active_folder()
+        selected = "all"
+        try:
+            if action == "delete":
+                path = folder_path(root, current)
+                occupied = any(path.iterdir())
+                dialog, box = self._dialog("Remover pasta", "Mover e remover" if occupied else "Remover")
+                message = (f"Mover todos os arquivos da pasta “{current}” para Sem pasta?" if occupied
+                           else f"Remover a pasta vazia “{current}”?")
+                box.pack_start(label(message, ellipsize=False), False, False, 0)
+                dialog.show_all()
+                accepted = dialog.run() == Gtk.ResponseType.OK
+                dialog.destroy()
+                if not accepted:
+                    return
+                delete_folder(root, current, move_to_root=occupied)
+                if self.selected and self.selected.folder == current:
+                    self.preferred_stem = self.selected.stem
+                selected = "root" if occupied else "all"
+            else:
+                creating = action == "create"
+                dialog, box = self._dialog("Nova pasta" if creating else "Renomear pasta", "Salvar")
+                entry = Gtk.Entry(text="" if creating else current, activates_default=True)
+                box.pack_start(label("Nome da pasta"), False, False, 0)
+                box.pack_start(entry, False, False, 0)
+                dialog.show_all()
+                response = dialog.run()
+                name = entry.get_text().strip()
+                dialog.destroy()
+                if response != Gtk.ResponseType.OK:
+                    return
+                if creating:
+                    create_folder(root, name)
+                else:
+                    rename_folder(root, current, name)
+                    if self.selected and self.selected.folder == current:
+                        self.preferred_stem = f"{name}/{self.selected.stem}"
+                selected = f"folder:{name}"
+            self.folders = list_folders(root)
+            self._refresh_folders(selected)
+            self._folder_changed(self.folder_select)
+            self._sync_after_edit()
+        except BlockingIOError:
+            self._error("Biblioteca em uso", "Aguarde a conclusão da operação em andamento.")
+        except (OSError, ValueError) as exc:
+            self._error("Não foi possível alterar a pasta", str(exc))
+        self._queue_scan()
+
     def _empty_label(self) -> None:
         self.library_empty.set_text("Nenhum resultado" if self.query else "Nenhuma gravação")
 
     def _matches(self, row: Gtk.ListBoxRow) -> bool:
-        return all(token in row.record.keywords for token in self.query)
+        return (self.folder_select.get_active_id() in {None, "all"} or row.record.folder == self.active_folder()
+                ) and all(token in row.record.keywords for token in self.query)
 
     def _search_changed(self, entry: Gtk.SearchEntry) -> None:
         self.query = search_key(entry.get_text()).split()
@@ -383,7 +542,7 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
 
     def _select_visible(self, stem: str | None) -> None:
         visible = [row for row in self.listbox.get_children() if self._matches(row)]
-        match = next((row for row in visible if row.record.stem == stem), None)
+        match = next((row for row in visible if row.record.rel_stem == stem), None)
         row = match or (visible[0] if visible else None)
         self.listbox.handler_block_by_func(self._item_selected)
         self.listbox.select_row(row)
@@ -392,7 +551,7 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
 
     def _item_selected(self, _box: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
         if row:
-            self.preferred_stem = row.record.stem
+            self.preferred_stem = row.record.rel_stem
         self._show_record(row.record if row else None)
 
     def _show_record(self, record: Recording | None) -> None:
@@ -407,7 +566,8 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
             self.viewer.set_visible_child_name("empty")
             return
         self.viewer.set_visible_child_name("document")
-        self.filename.set_text(record.filename)
+        self.filename.set_text(record.title)
+        self.filename.set_tooltip_text(record.title)
         self._render_transcript(record)
         self.render_summary(record)
         self._refresh_status()
@@ -418,6 +578,7 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
         if not content:
             self.buffer.set_text("A transcrição aparecerá aqui quando estiver pronta.")
         previous_blank = False
+        show_legacy_date = "- **Data da gravação:**" not in content
         for raw in content.splitlines():
             line = raw.replace("**", "").replace("\x60", "")
             if line == "---" or (not line and previous_blank):
@@ -426,9 +587,15 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
             parsed = SPEECH.match(line)
             end = self.buffer.get_end_iter
             if raw.startswith("# "):
-                self.buffer.insert_with_tags_by_name(end(), line[2:], "title")
+                heading = record.title if line == f"# Transcrição — {record.stem}" else line[2:]
+                self.buffer.insert_with_tags_by_name(end(), heading, "title")
             elif meta := METADATA.match(raw):
-                self.buffer.insert_with_tags_by_name(end(), f"{meta[1]}  ·  {meta[2].replace(chr(96), '')}", "metadata")
+                field, value = meta.groups()
+                if field in {"Título manual", "Origem do título"} or (field == "Data" and not show_legacy_date):
+                    continue
+                if field in {"Data", "Data da gravação"}:
+                    field, value = "Data da gravação", record.date.strftime("%d/%m/%Y às %H:%M:%S")
+                self.buffer.insert_with_tags_by_name(end(), f"{field}  ·  {value.replace(chr(96), '')}", "metadata")
             elif parsed:
                 timestamp, speaker, speech = parsed.groups()
                 self.buffer.insert_with_tags_by_name(end(), timestamp + "  ", "time")
@@ -510,14 +677,21 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
             return "⏳ Transcrevendo…"
         if active and record.audio and str(record.audio) == active.get("audio_path"):
             return "🔴 Gravando"
-        if self.summary_job and self.summary_job.get("stem") == record.stem:
+        if self.summary_job and self.summary_job.get("stem") == record.rel_stem:
             return "✨ Gerando resumo…"
         if record.transcribed:
             return "✅ Transcrito"
         return "🎧 Só áudio"
 
     def _refresh_status(self) -> None:
+        all_folders = self.folder_select.get_active_id() == "all"
+
+        def details(record):
+            folder = (f"📁 {record.folder}" if record.folder else "📄 Sem pasta") if all_folders else ""
+            return " · ".join(filter(None, [record.search_label, record.duration, "/".join(record.languages), folder]))
+
         for row in self.listbox.get_children():
+            row.details.set_text(details(row.record))
             has_audio = "Áudio disponível" if row.record.audio else "Áudio ausente"
             status = self._status(row.record, self.active, self.job)
             row.status.set_text(" · ".join(filter(None, [status, has_audio, self.record_drive_status(row.record)])))
@@ -527,7 +701,7 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
         status = self._status(record, self.active, self.job)
         audio_status = "Áudio disponível" if record.audio else "Áudio ausente"
         self.summary.set_text(" · ".join(filter(None, [
-            record.mode, record.search_label, record.duration, "/".join(record.languages), status, audio_status,
+            details(record), record.mode, status, audio_status,
             self.record_drive_status(record),
         ])))
         locked = status in {"🔴 Gravando", "⏳ Transcrevendo…", "✨ Gerando resumo…"}
@@ -536,6 +710,7 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
         self.play_button.set_sensitive(bool(record.audio) and status != "🔴 Gravando")
         self.transcribe_button.set_sensitive(bool(record.audio) and mutable and not self.job)
         self.rename_button.set_sensitive(mutable)
+        self.move_button.set_sensitive(mutable and bool(self.folders))
         self.delete_audio_button.set_sensitive(bool(record.audio) and mutable)
         self.delete_all_button.set_sensitive(mutable)
         self.summary_status(record, mutable)
@@ -579,6 +754,8 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
             title = self.title_entry.get_text().strip()
             if title:
                 command.append(f"--name={title}")
+            if folder := self.active_folder():
+                command.append(f"--folder={folder}")
         self.capture_command = True
         self._refresh_capture()
 
@@ -725,12 +902,44 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
             return
         try:
             self.preferred_stem = rename_recording(record, title)
-            if self.preferred_stem != record.stem and self.drive_cfg["gdrive_enabled"] and self.drive_cfg["gdrive_auto_sync"]:
-                self.sync_library(stem=self.preferred_stem)
+            self._sync_after_edit(self.preferred_stem)
         except BlockingIOError:
             self._error("Sincronização em andamento", "Tente renomear quando a operação do Google Drive terminar.")
         except (OSError, ValueError) as exc:
             self._error("Não foi possível renomear", str(exc))
+        self._queue_scan()
+
+    def _sync_after_edit(self, stem=None):
+        if self.drive_cfg["gdrive_enabled"] and self.drive_cfg["gdrive_auto_sync"]:
+            self.sync_library(stem=stem)
+
+    def _move(self, widget):
+        record = self.selected
+        if not record or not self._can_change(record):
+            return
+        menu = Gtk.Menu()
+        menu.attach_to_widget(widget, None)
+        for target in ("", *self.folders):
+            if target != record.folder:
+                item = Gtk.MenuItem(label=f"📁 {target}" if target else "📄 Sem pasta")
+                item.connect("activate", lambda _, target=target: self._move_to_folder(record, target))
+                menu.append(item)
+        menu.connect("selection-done", lambda current: current.destroy())
+        menu.show_all()
+        menu.popup_at_widget(widget, Gdk.Gravity.SOUTH_WEST, Gdk.Gravity.NORTH_WEST, Gtk.get_current_event())
+
+    def _move_to_folder(self, record, target):
+        if not self._can_change(record):
+            return
+        try:
+            self.preferred_stem = move_recording(record, target)
+            if self.folder_select.get_active_id() != "all":
+                self._refresh_folders(f"folder:{target}" if target else "root")
+            self._sync_after_edit(self.preferred_stem)
+        except BlockingIOError:
+            self._error("Biblioteca em uso", "Aguarde a conclusão da operação em andamento.")
+        except (OSError, ValueError) as exc:
+            self._error("Não foi possível mover a gravação", str(exc))
         self._queue_scan()
 
     def _delete(self, all_files: bool) -> None:
@@ -778,7 +987,7 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
         for source in [*self.timers, self.scan_source, self.feedback_source]:
             if source:
                 GLib.source_remove(source)
-        for monitor in (self.state_monitor, self.library_monitor):
+        for monitor in (self.state_monitor, self.library_monitor, *self.folder_monitors.values()):
             if monitor:
                 monitor.cancel()
 

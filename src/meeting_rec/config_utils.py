@@ -147,7 +147,7 @@ def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
 
 def append_history(entry: dict[str, Any]) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    with HISTORY_PATH.open("a", encoding="utf-8") as fh:
+    with state_lock("history"), HISTORY_PATH.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 

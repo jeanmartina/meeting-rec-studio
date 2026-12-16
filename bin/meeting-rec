@@ -137,14 +137,14 @@ def _end_capture(proc: subprocess.Popen) -> None:
             proc.wait()
 
 
-def _run_daemon(audio_path: Path, fmt: str, sample_rate: int, no_transcribe: bool, mode: str) -> int:
+def _run_daemon(audio_path: Path, fmt: str, sample_rate: int, no_transcribe: bool, mode: str, title: str = "") -> int:
     try:
         with cu.state_lock("recorder", blocking=False):
             if cu.read_json_if_alive(cu.ACTIVE_PATH):
                 return 1
             cu.LEVELS_PATH.unlink(missing_ok=True)
             try:
-                return _capture(audio_path, fmt, sample_rate, no_transcribe, mode)
+                return _capture(audio_path, fmt, sample_rate, no_transcribe, mode, title)
             finally:
                 cu.LEVELS_PATH.unlink(missing_ok=True)
                 cu.ACTIVE_PATH.unlink(missing_ok=True)
@@ -153,7 +153,10 @@ def _run_daemon(audio_path: Path, fmt: str, sample_rate: int, no_transcribe: boo
         return 1
 
 
-def _capture(audio_path: Path, fmt: str, sample_rate: int, no_transcribe: bool, mode: str) -> int:
+def _capture(audio_path: Path, fmt: str, sample_rate: int, no_transcribe: bool, mode: str, title: str = "") -> int:
+    from gdrive_sync import library_stem
+    from studio_library import title_path
+
     devices = cu.get_default_audio_devices()
     started_at = datetime.now()
     started_epoch = time.time()
@@ -186,29 +189,32 @@ def _capture(audio_path: Path, fmt: str, sample_rate: int, no_transcribe: bool, 
         "ffmpeg", "-n", "-v", "error", "-f", "s16le", "-ar", str(sample_rate),
         "-ac", "1" if is_note else "2", "-i", "pipe:0", *codec_args, str(audio_path),
     ]
-    if audio_path.exists():
-        _log(f"Arquivo de áudio já existe: {audio_path}")
-        return 1
-
     _log(f"Starting {mode} recording -> {audio_path}")
     with contextlib.ExitStack() as cleanup, tempfile.TemporaryFile() as encoder_errors:
         capture_processes = []
         buffers = []
-        for name, properties in zip(("mic", "sys"), capture_properties):
-            proc = subprocess.Popen(
-                [*capture_cmd, properties, "-"], stdout=subprocess.PIPE, bufsize=0
-            )
-            cleanup.callback(_end_capture, proc)
-            capture_processes.append(proc)
-            buffers.append(_StreamBuffer(proc.stdout, max_buf_bytes, name))
-        ff_proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=encoder_errors)
-        cleanup.callback(_end_capture, ff_proc)
+        with cu.state_lock("library"):
+            if (audio_path.parent.is_symlink() or not audio_path.parent.is_dir()
+                    or any(library_stem(path) == audio_path.stem for path in audio_path.parent.iterdir())):
+                _log(f"Destino indisponível: {audio_path}")
+                return 1
+            for name, properties in zip(("mic", "sys"), capture_properties):
+                proc = subprocess.Popen(
+                    [*capture_cmd, properties, "-"], stdout=subprocess.PIPE, bufsize=0
+                )
+                cleanup.callback(_end_capture, proc)
+                capture_processes.append(proc)
+                buffers.append(_StreamBuffer(proc.stdout, max_buf_bytes, name))
+            ff_proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=encoder_errors)
+            cleanup.callback(_end_capture, ff_proc)
 
-        cu.write_json_atomic(cu.ACTIVE_PATH, {
-            "pid": os.getpid(), "audio_path": str(audio_path), "format": fmt, "mode": mode,
-            "sample_rate": sample_rate, "started_at": started_at.isoformat(timespec="seconds"),
-            "started_epoch": started_epoch, "devices": devices,
-        })
+            if title:
+                cu.write_json_atomic(title_path(audio_path.parent, audio_path.stem), {"title": title})
+            cu.write_json_atomic(cu.ACTIVE_PATH, {
+                "pid": os.getpid(), "audio_path": str(audio_path), "format": fmt, "mode": mode,
+                "sample_rate": sample_rate, "started_at": started_at.isoformat(timespec="seconds"),
+                "started_epoch": started_epoch, "devices": devices,
+            })
 
         def notify_async(*args, **kwargs):
             threading.Thread(target=cu.notify, args=args, kwargs=kwargs, daemon=True).start()
@@ -312,7 +318,8 @@ def _capture(audio_path: Path, fmt: str, sample_rate: int, no_transcribe: bool, 
     cfg = cu.load_config()
     should_transcribe = not no_transcribe and bool(cfg["auto_transcribe"]) and size_kb >= 1.0
     if should_transcribe:
-        result = _spawn_transcription(audio_path, metadata=record_entry, dual_channel=not is_note)
+        result = _spawn_transcription(audio_path, metadata=record_entry, dual_channel=not is_note,
+                                      output_dir=audio_path.parent)
         cu.notify(
             f"Gravação encerrada ({mins:02d}:{secs:02d})",
             f"Salva em {audio_path.name}\nIniciando transcrição automática ({cfg['whisper_model']})…",
@@ -361,6 +368,9 @@ def _spawn_transcription(
 
 
 def cmd_start(args: argparse.Namespace) -> int:
+    from gdrive_sync import library_stem
+    from studio_library import folder_path
+
     cu.ensure_dirs()
     active = cu.read_json_if_alive(cu.ACTIVE_PATH)
     if active:
@@ -372,14 +382,15 @@ def cmd_start(args: argparse.Namespace) -> int:
     sample_rate = 48000 if args.mic_only else int(cfg.get("sample_rate") or 48000)
     ext, _ = _ffmpeg_codec_args(fmt)
 
-    out_dir = Path(cfg["output_dir"]).expanduser()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    root = Path(cfg["output_dir"]).expanduser().resolve()
+    out_dir = folder_path(root, args.folder) if args.folder else root
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     label = cu.sanitize_label(args.name or "")
     stem = f"{stamp}_{label}" if label else stamp
     candidate = stem
     index = 2
-    while any((out_dir / (candidate + suffix)).exists() for suffix in (ext, ".md", ".txt")):
+    stems = {library_stem(path) for path in out_dir.iterdir()}
+    while candidate in stems:
         candidate = f"{stem}_{index}"
         index += 1
     audio_path = out_dir / (candidate + ext)
@@ -399,6 +410,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     ]
     if args.no_transcribe:
         daemon_cmd.append("--no-transcribe")
+    if label and args.name:
+        daemon_cmd.append("--title=" + " ".join(args.name.split()))
 
     with cu.LOG_PATH.open("a", encoding="utf-8") as log_fh:
         proc = subprocess.Popen(
@@ -594,6 +607,8 @@ def cmd_plaud_ble(args: argparse.Namespace) -> int:
     from plaud_importer import call_ble, finish_ble_imports
 
     operation = args.command.removeprefix("plaud-ble-")
+    if operation == "delete" and not args.yes:
+        raise ValueError("Confirme a exclusão permanente do Plaud com --yes.")
     if operation == "scan":
         result = call_ble("scan")
     else:
@@ -603,8 +618,12 @@ def cmd_plaud_ble(args: argparse.Namespace) -> int:
             raise ValueError("Informe o MAC com --address ou salve um Plaud nas Preferências.")
         options = ["--address", address]
         if operation == "pull":
-            directory = (args.output_dir or Path(cfg["output_dir"])).expanduser().resolve()
+            directory = (args.output_dir or Path(cfg["output_dir"])).expanduser().absolute()
             options += ["--output-dir", str(directory), "--ids", *map(str, args.ids)]
+            if args.delete_after_pull:
+                options.append("--delete-after-pull")
+        if operation == "delete":
+            options += ["--ids", *map(str, args.ids)]
         result = call_ble(operation, *options)
         if operation == "pull" and result["status"] == "ok":
             result = finish_ble_imports(result, directory, args.transcribe, args.summarize)
@@ -618,6 +637,7 @@ def main() -> int:
 
     p_start = sub.add_parser("start", help="Iniciar gravação (L=Mic, R=Sistema)")
     p_start.add_argument("--name", "-n", default=None, help="Rótulo opcional para o arquivo")
+    p_start.add_argument("--folder", help="Pasta existente na biblioteca")
     p_start.add_argument("--format", "-f", choices=["mp3", "ogg", "flac"], default=None)
     p_start.add_argument("--no-transcribe", action="store_true", help="Não transcrever ao parar")
     p_start.add_argument("--mic-only", action="store_true", help="Gravar apenas o microfone")
@@ -630,6 +650,7 @@ def main() -> int:
         help_text = "Alternar Nota Rápida" if is_note else "Alternar gravação de reunião"
         toggle = sub.add_parser(command, help=help_text)
         toggle.add_argument("--name", "-n", default=None)
+        toggle.add_argument("--folder")
         toggle.add_argument("--format", "-f", choices=["mp3", "ogg", "flac"], default=None)
         toggle.add_argument("--no-transcribe", action="store_true")
         toggle.set_defaults(func=cmd_toggle, mic_only=is_note)
@@ -680,15 +701,20 @@ def main() -> int:
             p_plaud.add_argument("--transcribe", action="store_true")
             p_plaud.add_argument("--summarize", action=argparse.BooleanOptionalAction, default=None)
 
-    for operation in ("scan", "inspect", "list", "pull"):
+    for operation in ("scan", "inspect", "list", "pull", "delete"):
         ble = sub.add_parser(f"plaud-ble-{operation}", help="Acessar localmente o Plaud por Bluetooth")
         ble.set_defaults(func=cmd_plaud_ble)
         if operation == "inspect":
             ble.add_argument("address")
         elif operation in {"list", "pull"}:
             ble.add_argument("--address")
-        if operation == "pull":
+        elif operation == "delete":
+            ble.add_argument("--address", required=True)
+            ble.add_argument("--yes", action="store_true")
+        if operation in {"pull", "delete"}:
             ble.add_argument("--ids", nargs="+", required=True, type=int)
+        if operation == "pull":
+            ble.add_argument("--delete-after-pull", action="store_true")
             ble.add_argument("--output-dir", type=Path)
             ble.add_argument("--transcribe", action="store_true")
             ble.add_argument("--summarize", action=argparse.BooleanOptionalAction, default=None)
@@ -699,8 +725,9 @@ def main() -> int:
     p_daemon.add_argument("--sample-rate", required=True, type=int)
     p_daemon.add_argument("--no-transcribe", action="store_true")
     p_daemon.add_argument("--mode", choices=["meeting", "note"], default="meeting")
+    p_daemon.add_argument("--title", default="")
     p_daemon.set_defaults(
-        func=lambda a: _run_daemon(a.audio_path, a.format, a.sample_rate, a.no_transcribe, a.mode)
+        func=lambda a: _run_daemon(a.audio_path, a.format, a.sample_rate, a.no_transcribe, a.mode, a.title)
     )
 
     args = parser.parse_args()

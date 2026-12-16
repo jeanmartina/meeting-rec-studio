@@ -224,20 +224,24 @@ def transcribe_file(
     summarize_override: bool | None = None,
     send_notification: bool = True,
 ) -> dict[str, Any]:
+    from gdrive_sync import visible_folder
+
     cfg = cu.load_config()
-    out_dir = (output_dir or Path(cfg["output_dir"]).expanduser()).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    root = Path(cfg["output_dir"]).expanduser().resolve()
+    audio_path = audio_path.expanduser().resolve()
+    parent = audio_path.parent
+    default = parent if parent.parent == root and visible_folder(parent) else root
+    out_dir = (output_dir or default).expanduser().resolve()
     chosen_model = model_name or str(cfg.get("whisper_model") or "turbo")
     multilingual = bool(cfg.get("multilingual", True))
     keep_audio = bool(cfg.get("keep_audio", True)) if keep_audio_override is None else keep_audio_override
 
-    audio_path = audio_path.expanduser().resolve()
-    if not audio_path.exists():
-        raise FileNotFoundError(f"Audio file not found: {audio_path}")
-
     meta = metadata or {}
     mode = "note" if meta.get("mode") == "note" else "meeting"
     with cu.state_lock("transcription"):
+        if not audio_path.is_file():
+            raise FileNotFoundError(f"Audio file not found: {audio_path}")
+        out_dir.mkdir(parents=True, exist_ok=True)
         result = _transcribe(
             audio_path, out_dir, chosen_model, multilingual, keep_audio, dual_channel,
             meta, mode, bool(cfg["copy_note_to_clipboard"]), send_notification,
@@ -258,12 +262,27 @@ def transcribe_file(
         return result
 
 
+def recording_date(audio_path: Path, meta: dict) -> datetime:
+    from studio_library import parse_date, stem_date
+
+    started = parse_date(meta.get("started_at")) or stem_date(audio_path.stem)
+    if started is not None:
+        return started
+    try:
+        return datetime.fromtimestamp(audio_path.stat().st_mtime)
+    except (OSError, OverflowError, ValueError):
+        return datetime.now()
+
+
 def _transcribe(
     audio_path: Path, out_dir: Path, chosen_model: str, multilingual: bool,
     keep_audio: bool, dual_channel: bool | None, meta: dict[str, Any],
     mode: str, copy_note: bool, send_notification: bool,
 ) -> dict[str, Any]:
-    started_at = datetime.now()
+    from studio_library import read_text, speech_title, stem_title, summary_title, title_metadata, with_title
+
+    started_at = recording_date(audio_path, meta)
+    transcribed_at = datetime.now()
     t_start = time.monotonic()
     cu.write_json_atomic(
         cu.TRANSCRIBING_PATH,
@@ -272,7 +291,7 @@ def _transcribe(
             "audio_path": str(audio_path),
             "mode": mode,
             "model": chosen_model,
-            "started_at": started_at.isoformat(timespec="seconds"),
+            "started_at": transcribed_at.isoformat(timespec="seconds"),
         },
     )
 
@@ -350,12 +369,15 @@ def _transcribe(
         md_lines = [
             f"# Transcrição — {stem}",
             "",
-            f"- **Data:** {meta.get('started_at') or started_at.strftime('%Y-%m-%d %H:%M:%S')}",
+            f"- **Data:** {started_at:%Y-%m-%d %H:%M:%S}",
+            f"- **Data da gravação:** {started_at:%Y-%m-%d %H:%M:%S}",
             f"- **Duração:** {_format_ts(duration)}",
             f"- **Idioma(s) detectado(s):** {lang_summary}",
             f"- **Modelo STT:** `faster-whisper/{chosen_model}` (`int8`, multilingual={multilingual})",
             f"- **Modo:** {'Nota Rápida' if mode == 'note' else 'Reunião'}",
         ]
+        if transcribed_at.replace(microsecond=0) > started_at.replace(microsecond=0):
+            md_lines.append(f"- **Transcrito em:** {transcribed_at:%Y-%m-%d %H:%M:%S}")
         if mode == "meeting":
             md_lines.append(f"- **Separação de canais:** {'Sim (L=Você / R=Participantes)' if use_dual else 'Não (transcrição mono)'}")
         if devices.get("source_label") or devices.get("sink_label"):
@@ -385,7 +407,19 @@ def _transcribe(
                     txt_lines.append(f"[{ts_str}] {seg.text}")
 
         text = ("\n\n" if prose else "\n").join(txt_lines)
-        cu.write_text_atomic(md_path, "\n".join(md_lines) + "\n")
+        title, manual, origin = title_metadata(out_dir, stem, read_text(md_path))
+        if manual:
+            title = title or stem_title(stem)
+        elif origin != "resumo":
+            descriptive = summary_title(read_text(out_dir / (stem + ".summary.md")))
+            title = descriptive or speech_title("\n".join(seg.text for seg in merged))
+            origin = "resumo" if descriptive else "transcrição"
+
+        def markdown_text():
+            body = "\n".join(md_lines) + "\n"
+            return with_title(body, title, manual=manual, origin=origin) if title else body
+
+        cu.write_text_atomic(md_path, markdown_text())
         cu.write_text_atomic(txt_path, text + "\n")
 
         audio_removed = False
@@ -397,7 +431,7 @@ def _transcribe(
                 _log(f"Could not delete audio {audio_path}: {exc}")
             if audio_removed:
                 md_lines[audio_line] = "- **Áudio:** descartado automaticamente após transcrição"
-                cu.write_text_atomic(md_path, "\n".join(md_lines) + "\n")
+                cu.write_text_atomic(md_path, markdown_text())
 
         if prose and merged and copy_note and not cu.copy_text_to_clipboard(text):
             _log("Não foi possível copiar a nota para o clipboard.")

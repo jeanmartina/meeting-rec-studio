@@ -29,6 +29,7 @@ class LocalFixture(unittest.TestCase):
         self.output = self.root / "Transcripts"
         self.output.mkdir()
         self.enterContext(patch.multiple(cu, STATE_DIR=self.state, CONFIG_PATH=self.state / "config.json",
+                                        ACTIVE_PATH=self.state / "active.json",
                                         SUMMARIZING_PATH=self.state / "summarizing.json",
                                         HISTORY_PATH=self.state / "history.jsonl", LOG_PATH=self.state / "meeting-rec.log"))
         self.config = {**cu.DEFAULT_CONFIG, "output_dir": str(self.output)}

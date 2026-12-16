@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 import config_utils as cu
-from gdrive_sync import library_stem
+from gdrive_sync import library_stem, relative_name
 
 SUFFIXES = {".mp3", ".wav", ".opus", ".m4a", ".ogg", ".flac", ".aac"}
 BLE_TIP = ("Acorde o Plaud Note Pro (pressione o botão) e feche/desconecte o app no celular "
@@ -29,7 +29,7 @@ def call_ble(command: str, *args: str, context: dict | None = None) -> dict:
     try:
         proc = subprocess.run(options, capture_output=True, text=True, check=False,
                               input=json.dumps(context) if context is not None else "",
-                              timeout=60 if command != "pull" else None)
+                              timeout=None if command in {"pull", "delete"} else 60)
         result = json.loads(proc.stdout)
         if isinstance(result, dict) and "status" in result:
             return result
@@ -58,6 +58,15 @@ class Audio:
 
 def imported_path() -> Path:
     return cu.STATE_DIR / "plaud_imported.json"
+
+
+def prepare_destination(directory: Path) -> None:
+    root = Path(cu.load_config()["output_dir"]).expanduser().resolve()
+    if directory.is_symlink():
+        raise ValueError("A pasta de destino é um link simbólico.")
+    if directory.parent.resolve() == root and not directory.is_dir():
+        raise FileNotFoundError("A pasta de destino não está mais na biblioteca.")
+    directory.mkdir(parents=True, exist_ok=True)
 
 
 def keywords(config: dict) -> tuple[str, ...]:
@@ -135,9 +144,9 @@ def scan(path: Path | None = None, *, gio_mounts=()) -> tuple[bool, list[Path], 
 
 
 def copy_recordings(items: list[Audio], directory: Path) -> tuple[list[Path], list[str]]:
-    directory.mkdir(parents=True, exist_ok=True)
     paths, errors = [], []
     with cu.state_lock("plaud"), cu.state_lock("library"):
+        prepare_destination(directory)
         imported = cu.read_json(imported_path()) or {}
         stems = {library_stem(p) for p in directory.iterdir()}
         for item in items:
@@ -165,7 +174,8 @@ def copy_recordings(items: list[Audio], directory: Path) -> tuple[list[Path], li
                             raise OSError("O áudio foi alterado durante a cópia.")
                     os.link(spool.name, target)
                     try:
-                        imported[item.key] = {"file": target.name, "imported_at": datetime.now().isoformat(timespec="seconds")}
+                        imported[item.key] = {"file": relative_name(target),
+                                              "imported_at": datetime.now().isoformat(timespec="seconds")}
                         cu.write_json_atomic(imported_path(), imported)
                     except OSError:
                         imported.pop(item.key, None)

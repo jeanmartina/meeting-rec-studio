@@ -2,11 +2,12 @@
 
 import asyncio
 import base64
+import contextlib
 import io
 import json
 import struct
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -55,11 +56,13 @@ class FakeClient:
 
 
 class FakeRecorder(FakeClient):
-    def __init__(self, key, audio, *, short_end_marker=False, drop_once_at=None):
+    def __init__(self, key, audio, *, short_end_marker=False, drop_once_at=None, delete_status=0, on_delete=None):
         super().__init__()
         self.audio = audio
         self.short_end_marker = short_end_marker
         self.drop_once_at = drop_once_at
+        self.delete_status = delete_status
+        self.on_delete = on_delete
         self.sent = []
         self.counter = 20
         self.nonce, self.aad = b"N" * 12, b"A" * 12
@@ -111,6 +114,11 @@ class FakeRecorder(FakeClient):
                 self.send(struct.pack("<BIIBB", 2, RECORDING_ID, 0xFFFFFFFF, 1, 1))
         elif self.sent[-1] == protocol.TRANSFER_STOP:
             self.send(protocol.command(protocol.TRANSFER_STOP_RSP))
+        elif self.sent[-1] == protocol.DELETE_FILE:
+            assert struct.unpack("<I", raw[7:]) == (RECORDING_ID,)
+            if self.on_delete:
+                self.on_delete()
+            self.send(protocol.command(protocol.DELETE_FILE_RSP, struct.pack("<IB", RECORDING_ID, self.delete_status)))
         else:
             raise AssertionError("Unexpected command sent to simulated recorder")
 
@@ -226,6 +234,67 @@ class PlaudBLETests(LocalFixture):
         self.assertIn(protocol.TRANSFER_STOP, clients[0].sent)
         self.assertEqual(clients[0].sent.count(protocol.TRANSFER_START), 2)
         self.assertNotIn(30, clients[0].sent)
+
+    def test_authenticated_device_delete_reports_success_and_status_failure(self):
+        key = self.identity()
+        for status in (0, 12):
+            with self.subTest(status=status):
+                recorder = FakeRecorder(key, b"audio", delete_status=status)
+                result = asyncio.run(worker.transfer(MAC, [RECORDING_ID], delete=True,
+                                                     client_factory=lambda *_a, **_k: recorder))
+                self.assertEqual(recorder.sent[-1], 30)
+                self.assertNotIn(protocol.TRANSFER_START, recorder.sent)
+                self.assertEqual(result["deleted"], [RECORDING_ID] if status == 0 else [])
+                self.assertEqual(result["failed"], [RECORDING_ID] if status else [])
+                if status:
+                    self.assertIn("status 12", result["errors"][0])
+
+    def test_delete_after_pull_requires_successful_publish_and_skips_previous_import(self):
+        key = self.identity()
+        plain = io.BytesIO()
+        protocol.wrap_mono_opus(io.BytesIO(b"\xb8" + b"\0" * 79), plain)
+        audio = plain.getvalue()
+        header = bytearray(512)
+        struct.pack_into("<8sHH", header, 0, b"PLAUD.AI", 1, 512)
+        header[128:144] = struct.pack("<I", 1) + b"N" * 12
+        content_key = b"Y" * 32
+        header[256:512] = key.public_key().encrypt(content_key, padding.PKCS1v15())
+
+        def encrypted(body):
+            stream = Cipher(algorithms.ChaCha20(content_key, bytes(header[128:144])), None).encryptor()
+            return bytes(header) + stream.update(body) + stream.finalize()
+
+        def pull(recorder):
+            return asyncio.run(worker.transfer(MAC, [RECORDING_ID], self.output, delete_after_pull=True,
+                                                 client_factory=lambda *_a, **_k: recorder))
+
+        for body, override in [(b"invalid audio", None), (audio[:-1], None), (audio, "download"), (audio, "publish")]:
+            with self.subTest(override=override, size=len(body)):
+                recorder = FakeRecorder(key, encrypted(body))
+                with contextlib.ExitStack() as stack:
+                    if override == "download":
+                        stack.enter_context(patch.object(protocol.ReadSession, "download", side_effect=OSError("link")))
+                    if override == "publish":
+                        stack.enter_context(patch.object(cu, "write_json_atomic", side_effect=OSError("disk")))
+                    result = pull(recorder)
+                self.assertIn(RECORDING_ID, result["failed"])
+                self.assertTrue(result["errors"])
+                self.assertNotIn(protocol.DELETE_FILE, recorder.sent)
+                self.assertEqual(list(self.output.iterdir()), [])
+
+        def check_publish():
+            target, = self.output.glob("*.ogg")
+            self.assertEqual(target.read_bytes(), audio)
+            self.assertEqual(target.stat().st_mtime, RECORDING_ID)
+            self.assertIn(target.name, [entry["file"] for entry in cu.read_json(imported_path()).values()])
+
+        self.assertEqual(pull(FakeRecorder(key, encrypted(audio), on_delete=check_publish))["deleted"],
+                         [RECORDING_ID])
+        repeated = FakeRecorder(key, encrypted(audio))
+        result = pull(repeated)
+        self.assertEqual(result["kept"], [RECORDING_ID])
+        self.assertEqual(result["skipped"], 1)
+        self.assertNotIn(protocol.DELETE_FILE, repeated.sent)
 
     def test_crypto_rejects_tampering_and_replay(self):
         aead = ChaCha20Poly1305(b"K" * 32)

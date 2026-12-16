@@ -143,22 +143,38 @@ def run_sync(stem: str | None) -> dict:
         service = service_for(credentials())
         manifest = drive.read_manifest()
         stats = dict(uploaded=0, updated=0, skipped=0, failed=0)
-        directory = Path(config["output_dir"]).expanduser()
-        for path in sorted(directory.iterdir()):
-            if (stem is not None and drive.library_stem(path) != stem
-                    or not drive.eligible(path, config["gdrive_sync_audio"])):
+        directory = Path(config["output_dir"]).expanduser().resolve()
+        for local in [directory, *sorted(p for p in directory.iterdir() if drive.visible_folder(p))]:
+            prefix = "" if local == directory else local.name + "/"
+            if stem is not None and Path(stem).parent != Path(prefix):
                 continue
-            try:
-                result = drive.sync_file(service, path, folder, email, manifest, media_for)
-                stats[result] += 1
-            except Exception as exc:
-                entry = manifest.get(path.name, {})
-                if entry.get("folder_id") != folder or entry.get("account") != email:
-                    entry = {}
-                entry.update(folder_id=folder, account=email, error=error_message(exc))
-                manifest[path.name] = entry
-                cu.write_json_atomic(drive.manifest_path(), manifest)
+            parent = folder
+            parent_error = None
+            if prefix:
+                try:
+                    parent = drive.ensure_subfolder(service, folder, local.name)
+                except Exception as exc:
+                    parent_error = exc
+            paths = [p for p in sorted(local.iterdir()) if drive.eligible(p, config["gdrive_sync_audio"])
+                     and (stem is None or prefix + drive.library_stem(p) == stem)]
+            if parent_error and not paths:
                 stats["failed"] += 1
+            for path in paths:
+                key = prefix + path.name
+                try:
+                    if parent_error:
+                        raise parent_error
+                    result = drive.sync_file(service, path, folder, email, manifest, media_for,
+                                             key=key, parent=parent)
+                    stats[result] += 1
+                except Exception as exc:
+                    entry = manifest.get(key, {})
+                    if entry.get("folder_id") != folder or entry.get("account") != email:
+                        entry = {}
+                    entry.update(folder_id=folder, account=email, error=error_message(exc))
+                    manifest[key] = entry
+                    cu.write_json_atomic(drive.manifest_path(), manifest)
+                    stats["failed"] += 1
         return stats
     except Exception as exc:
         cu.write_json_atomic(cu.SYNC_ERROR_PATH, {"stem": stem, "error": error_message(exc)})

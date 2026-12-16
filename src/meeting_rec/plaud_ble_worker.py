@@ -1,4 +1,4 @@
-"""JSON worker for local BLE discovery, inspection and read-only Plaud imports."""
+"""JSON worker for local BLE discovery, imports and explicit device deletion."""
 
 from __future__ import annotations
 
@@ -16,14 +16,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from bleak.exc import BleakError
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 
 import config_utils as cu
-from gdrive_sync import library_stem
-from plaud_importer import imported_path
-from plaud_ble_protocol import PlaudError, ReadSession, Recording, decode_recording, device_key_error
+from gdrive_sync import library_stem, relative_name
+from plaud_importer import imported_path, prepare_destination
+from plaud_ble_protocol import PlaudError, ReadSession, Recording, decode_recording, device_key_error, validate_ogg
 
 
 def uuid(number: int) -> str:
@@ -202,10 +203,10 @@ def recording_key(identity: Identity, recording: Recording) -> str:
 
 def publish_recording(audio, directory: Path, identity: Identity, recording: Recording) -> Path | None:
     """Publish complete audio and the dedup entry under the same library lock as folder imports."""
-    directory.mkdir(parents=True, exist_ok=True)
     key = recording_key(identity, recording)
     base = datetime.fromtimestamp(recording.id).strftime("%Y-%m-%d_%H-%M-%S_Plaud")
     with cu.state_lock("plaud"), cu.state_lock("library"):
+        prepare_destination(directory)
         manifest = cu.read_json(imported_path()) or {}
         if key in manifest:
             return None
@@ -220,9 +221,16 @@ def publish_recording(audio, directory: Path, identity: Identity, recording: Rec
             while block := audio.read(65536):
                 spool.write(block)
             spool.flush()
+            os.utime(spool.name, (recording.id, recording.id))
+            os.fsync(spool.fileno())
             os.link(spool.name, target)
-            manifest[key] = {"file": target.name, "imported_at": datetime.now().isoformat(timespec="seconds")}
+            manifest[key] = {"file": relative_name(target), "imported_at": datetime.now().isoformat(timespec="seconds")}
             try:
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
                 cu.write_json_atomic(imported_path(), manifest)
             except OSError:
                 target.unlink()
@@ -230,7 +238,8 @@ def publish_recording(audio, directory: Path, identity: Identity, recording: Rec
         return target
 
 
-async def transfer(address: str, ids: list[int] | None = None, output: Path | None = None, *, client_factory=None) -> dict:
+async def transfer(address: str, ids: list[int] | None = None, output: Path | None = None, *,
+                   client_factory=None, delete: bool = False, delete_after_pull: bool = False) -> dict:
     identity = load_identity(address)
     if client_factory is None:
         from bleak import BleakClient
@@ -257,31 +266,54 @@ async def transfer(address: str, ids: list[int] | None = None, output: Path | No
                                     "imported": recording_key(identity, rec) in manifest}
                                    for rec in sorted(recordings, key=lambda rec: rec.id, reverse=True)]}
         selected = set(ids)
-        errors = [f"Gravação {item} indisponível no aparelho." for item in sorted(selected - {r.id for r in recordings})]
+        unavailable = sorted(selected - {r.id for r in recordings})
+        errors = [f"Gravação {item} indisponível no aparelho." for item in unavailable]
+        deleted, kept = [], []
+
+        async def erase(recording_id):
+            try:
+                await link.delete_recording(recording_id)
+            except (PlaudError, TimeoutError, OSError, BleakError) as exc:
+                errors.append(f"Exclusão de {recording_id}: {str(exc) or 'tempo limite excedido.'}")
+            else:
+                deleted.append(recording_id)
+
         paths, skipped = [], 0
         for rec in recordings:
             if rec.id not in selected:
                 continue
+            if delete:
+                await erase(rec.id)
+                continue
             if recording_key(identity, rec) in manifest:
                 skipped += 1
+                kept.append(rec.id)
                 continue
             with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as audio:
                 try:
                     await link.download(rec, source)
-                except (PlaudError, TimeoutError, OSError) as exc:
+                except (PlaudError, TimeoutError, OSError, BleakError) as exc:
                     errors.append(f"Gravação {rec.id}: {str(exc) or 'tempo limite excedido.'}")
                     errors.append("A conexão foi interrompida. Atualize a lista para selecionar os itens restantes.")
                     break
                 try:
                     decode_recording(source, audio, identity.key, link.channels, link.ogg)
+                    if delete_after_pull:
+                        validate_ogg(audio)
                     path = publish_recording(audio, output, identity, rec)
                     if path:
                         paths.append(str(path))
+                        if delete_after_pull:
+                            await erase(rec.id)
                     else:
                         skipped += 1
-                except (PlaudError, OSError) as exc:
+                        kept.append(rec.id)
+                except (PlaudError, OSError, ValueError) as exc:
                     errors.append(f"Gravação {rec.id}: {exc}")
-        return {"paths": paths, "skipped": skipped, "errors": errors}
+        result = {"paths": paths, "skipped": skipped, "errors": errors}
+        if delete or delete_after_pull:
+            result.update(deleted=deleted, failed=sorted(selected - set(deleted) - set(kept)), kept=kept)
+        return result
 
 
 async def dispatch(args: argparse.Namespace) -> dict:
@@ -305,21 +337,24 @@ async def dispatch(args: argparse.Namespace) -> dict:
         return import_identity(address, args.path, from_context.get("token", ""), from_context.get("serial", ""))
     if args.command == "list":
         return await transfer(address)
-    return await transfer(address, args.ids, args.output_dir.expanduser().resolve())
+    if args.command == "delete":
+        return await transfer(address, args.ids, delete=True)
+    return await transfer(address, args.ids, args.output_dir.expanduser().absolute(),
+                          delete_after_pull=args.delete_after_pull)
 
 
 def main() -> int:
-    from bleak.exc import BleakError
-
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("scan")
-    for name in ("inspect", "list", "pull", "import-key"):
+    for name in ("inspect", "list", "pull", "delete", "import-key"):
         operation = commands.add_parser(name)
         operation.add_argument("--address", required=True)
-        if name == "pull":
+        if name in {"pull", "delete"}:
             operation.add_argument("--ids", type=int, nargs="+", required=True)
+        if name == "pull":
             operation.add_argument("--output-dir", type=Path, required=True)
+            operation.add_argument("--delete-after-pull", action="store_true")
         if name == "import-key":
             operation.add_argument("--path", type=Path, required=True)
             operation.add_argument("--context-stdin", action="store_true")
