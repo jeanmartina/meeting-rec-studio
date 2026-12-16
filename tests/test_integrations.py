@@ -30,12 +30,75 @@ class LocalFixture(unittest.TestCase):
         self.output.mkdir()
         self.enterContext(patch.multiple(cu, STATE_DIR=self.state, CONFIG_PATH=self.state / "config.json",
                                         SUMMARIZING_PATH=self.state / "summarizing.json",
-                                        HISTORY_PATH=self.state / "history.jsonl"))
+                                        HISTORY_PATH=self.state / "history.jsonl", LOG_PATH=self.state / "meeting-rec.log"))
         self.config = {**cu.DEFAULT_CONFIG, "output_dir": str(self.output)}
         cu.save_config(self.config)
 
 
 class SummaryTests(LocalFixture):
+    def test_model_normalization_and_cache_choices(self):
+        self.assertEqual(ai.normalize_model_and_effort("codex", "GPT-6.2-Sol xhigh", ""),
+                         ("gpt-6.2-sol", "xhigh"))
+        self.assertEqual(ai.normalize_model_and_effort("claude", "Claude-Opus-4-6 HIGH", "low"),
+                         ("claude-opus-4-6", "low"))
+        cache = self.root / ".codex" / "models_cache.json"
+        cu.write_json_atomic(cache, {"models": [{"slug": "gpt-6.2-sol"}, {"slug": "gpt-custom"},
+                                                {"slug": "Invalid Display Name"}]})
+        with patch.object(cu, "HOME", self.root):
+            models = ai.available_models("codex")
+        self.assertEqual(models.count("gpt-6.2-sol"), 1)
+        self.assertIn("gpt-custom", models)
+        self.assertNotIn("Invalid Display Name", models)
+
+    def test_reasoning_effort_arguments(self):
+        def run(args, **_kwargs):
+            if args[0] == "/mock/codex":
+                self.assertIn('model_reasoning_effort="xhigh"', args)
+                self.assertIn("gpt-6.2-sol", args)
+                Path(args[args.index("--output-last-message") + 1]).write_text("Done")
+            elif args[1] == "--help":
+                return subprocess.CompletedProcess(args, 0, "  --effort <level>  Effort\n", "")
+            else:
+                self.assertIn("--effort", args)
+                self.assertEqual(args[args.index("--effort") + 1], "high")
+            return subprocess.CompletedProcess(args, 0, "Done", "")
+
+        ai.claude_supports_effort.cache_clear()
+        self.addCleanup(ai.claude_supports_effort.cache_clear)
+        with patch.object(ai, "locate_cli", side_effect=lambda key: "/mock/" + key), \
+                patch.object(ai.subprocess, "run", side_effect=run):
+            self.assertEqual(ai.run_cli("codex", "GPT-6.2-Sol xhigh", "Synthetic"), "Done")
+            self.assertEqual(ai.run_cli("claude", "sonnet", "Synthetic", effort="high"), "Done")
+        with patch.object(ai, "locate_cli", return_value="/older/claude"), \
+                patch.object(ai, "claude_supports_effort", return_value=False), \
+                patch.object(ai.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "Done", "")) as run:
+            ai.run_cli("claude", "sonnet", "Synthetic", effort="high")
+        self.assertNotIn("--effort", run.call_args.args[0])
+        self.assertIn("esforço padrão", cu.LOG_PATH.read_text())
+
+    def test_cli_failures_surface_auth_or_model_without_logging_credentials(self):
+        failure = subprocess.CompletedProcess([], 1, "Error: authorization: Bearer private-synthetic-secret",
+                                               "Your access token could not be refreshed. Please log out and sign in again.")
+        with patch.object(ai, "locate_cli", return_value="/mock/codex"), \
+                patch.object(ai.subprocess, "run", return_value=failure):
+            with self.assertRaisesRegex(RuntimeError, "env -u CODEX_HOME codex login"):
+                ai.run_cli("codex", "", "Synthetic")
+        text = cu.LOG_PATH.read_text()
+        self.assertIn("could not be refreshed", text)
+        self.assertIn("stdout", text)
+        self.assertNotIn("private-synthetic-secret", text)
+        event = {"type": "turn.failed", "error": {"message": "Invalid model: fixture-model"}}
+        failure = subprocess.CompletedProcess([], 1, json.dumps(event), "")
+        with patch.object(ai, "locate_cli", return_value="/mock/codex"), \
+                patch.object(ai.subprocess, "run", return_value=failure):
+            with self.assertRaisesRegex(RuntimeError, "Invalid model: fixture-model"):
+                ai.run_cli("codex", "fixture-model", "Synthetic")
+
+    def test_authentication_launcher_targets_desktop_codex_session(self):
+        with patch.object(ai, "locate_cli", side_effect=lambda key: "/mock/" + key):
+            self.assertEqual(ai.login_command("codex")[-5:], ["env", "-u", "CODEX_HOME", "/mock/codex", "login"])
+            self.assertEqual(ai.login_command("claude")[-3:], ["/mock/claude", "auth", "login"])
+
     def example(self, code):
         path = self.output / f"fixture_{code}.md"
         path.write_text(f"# Transcrição\n- **Idioma(s) detectado(s):** ({code}, 99%)\n"
@@ -89,7 +152,7 @@ class SummaryTests(LocalFixture):
         path.write_text("Plan the accessibility audit.\n" * 5500)
         calls = []
 
-        def respond(_provider, _model, prompt):
+        def respond(_provider, _model, prompt, **_kwargs):
             calls.append(len(prompt))
             if "3.000 caracteres" in prompt:
                 return '{"languages":["en"],"notes":"Plan an audit."}'

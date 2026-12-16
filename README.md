@@ -21,7 +21,7 @@ Feito para quem precisa gravar reuniões (Meet, Teams, Zoom, etc.) ou anotaçõe
   - Biblioteca de `~/Downloads/Transcripts` com busca por nome e no conteúdo das transcrições e resumos, visualizador em abas, atalhos de cópia e ações para ouvir, retranscrever, renomear e apagar arquivos.
   - **Resumos com templates editáveis** em português do Brasil e, para reuniões em outros idiomas, também nos idiomas originais. Exportação PDF com tabelas de ações e numeração de páginas.
   - **Google Drive** com seletor de pastas e sincronização incremental de arquivos locais.
-  - **Importação de áudios Plaud** com detecção de dispositivos USB, escolha de gravações e fila de transcrição.
+  - **Importação de áudios Plaud Note Pro por Bluetooth LE**, escolha de gravações e fila de transcrição. Também aceita arquivos de uma pasta local.
 - **Ícone permanente na bandeja (`systemd --user`):**
   - Mostra o cronômetro `REC MM:SS`, transcrição, geração de resumo ou sincronização com o Drive, além dos dispositivos PipeWire ativos.
 
@@ -80,9 +80,13 @@ Na primeira transcrição, o modelo selecionado (`large-v3-turbo` por padrão; `
   meeting-rec status [--json]
   meeting-rec transcribe /caminho/para/audio.mp3
   meeting-rec devices
-  meeting-rec summarize /caminho/reuniao.md --provider codex --template reuniao_executiva
+  meeting-rec summarize /caminho/reuniao.md --provider codex --model gpt-6.2-sol --effort high
   meeting-rec export-pdf /caminho/reuniao.summary.md --section all
   meeting-rec sync
+  meeting-rec plaud-ble-scan
+  meeting-rec plaud-ble-inspect AA:BB:CC:DD:EE:FF
+  meeting-rec plaud-ble-list --address AA:BB:CC:DD:EE:FF
+  meeting-rec plaud-ble-pull --address AA:BB:CC:DD:EE:FF --ids ID --transcribe --summarize
   meeting-rec plaud-scan --path /caminho/dos/audios
   meeting-rec plaud-import --path /caminho/dos/audios --all --transcribe --summarize
   ```
@@ -91,8 +95,8 @@ Na primeira transcrição, o modelo selecionado (`large-v3-turbo` por padrão; `
 
 ## Resumos e templates de IA
 
-1. Instale e autentique o **Codex CLI** com `codex login` ou o **Claude Code** com `claude auth login`. O Studio procura o executável no `PATH`, em `~/.npm-global/bin` e em `~/.local/bin`.
-2. Em **Preferências → IA & Templates**, escolha o CLI e, se quiser, um modelo. O modelo fica no padrão do provedor quando o campo está vazio. O Studio usa a sessão autenticada do CLI e dispensa uma chave de API adicional. O CLI envia o texto da reunião ao provedor selecionado e está sujeito aos limites dessa conta.
+1. Instale o **Codex CLI** ou o **Claude Code**. Em **Preferências → IA & Templates**, selecione o provedor e clique em **🔑 Autenticar CLI** para entrar no terminal. Para o Codex aberto pelo menu do MATE, o botão usa a sessão de `env -u CODEX_HOME codex login`.
+2. Use **Modelo** para escolher ou digitar o identificador e **Esforço** para selecionar uma opção separada. Os campos vazios usam o padrão do CLI. O CLI usa a sessão autenticada e envia o texto ao provedor, de acordo com os limites da conta. Se o comando falhar, o Studio mostra a razão e registra os diagnósticos em `~/.local/state/meeting-rec/meeting-rec.log`.
 3. Abra **Editar templates…** para criar, duplicar e editar. As alterações nos cinco templates incluídos ficam no diretório de estado do usuário. **Remover / Restaurar** exclui um template criado pelo usuário ou restaura a versão incluída.
 4. O Studio gera resumos automaticamente depois de transcrever fala quando a opção estiver ativa. Use **✨ Resumo → ⚡ Gerar / Regerar** para escolher outro template ou repetir a geração. Transcrições longas são condensadas em trechos antes da geração final.
 
@@ -115,11 +119,13 @@ O JSON do cliente fica com permissão `0600` no diretório de estado. O token fi
 
 ## Importar de um Plaud
 
-1. Conecte o Plaud por USB. Se houver áudios novos em uma pasta reconhecida, a bandeja avisa e abre o Studio para selecionar o que importar.
-2. Na lista, confira a data e o tamanho e escolha se deseja **Transcrever automaticamente** e **Gerar resumo após transcrever**. A fila processa um áudio por vez. Os originais permanecem no dispositivo.
-3. Se o USB for detectado sem pasta montada, monte o dispositivo via MTP ou clique em **📥 Plaud → Selecionar pasta…**. A detecção depende da identificação USB ou do nome da pasta. Em **Preferências → Plaud USB**, ajuste as palavras de identificação ou informe uma pasta conhecida.
+1. Pressione o botão do Note Pro para acordá-lo e feche ou desconecte o aplicativo Plaud no celular. No Studio, abra **📥 Plaud → 🔍 Buscar Plaud Note Pro (Bluetooth)**. Selecione o aparelho e use **Inspecionar GATT** para consultar os serviços, o firmware e a bateria que ele expõe. É possível salvar o MAC como aparelho padrão.
+2. Para listar e baixar pelo protocolo 20, use **Importar credenciais locais…**. Selecione um JSON do vínculo existente com `serial`, `bindingToken`, `signature` (Base64) e `privateKey` (RSA de 2048 bits em PEM). Também é possível selecionar um diretório com `sn_signature.json` e `user_rsa_private.pem` e informar o número de série e o `bindingToken` do mesmo vínculo. O Studio valida os dados e grava as credenciais com permissão `0600` em `~/.local/state/meeting-rec/plaud_keys/`.
+3. Clique em **Listar gravações**, marque os itens e selecione **Baixar selecionadas**. O Studio autentica a conexão BLE usando as chaves já existentes, grava o áudio em Ogg/Opus e mantém os originais no Plaud. As opções de transcrição, resumo e sincronização com seu Google Drive seguem as preferências escolhidas.
 
-O importador também funciona com uma pasta local de áudios já copiados do dispositivo. Ele aceita MP3, WAV, Opus, M4A, Ogg, FLAC e AAC.
+O fluxo de transferência funciona diretamente por Bluetooth. A importação depende das credenciais de um vínculo existente com o gravador. O provisionamento inicial de chaves Plaud e a transferência pelo protocolo 30 ficam fora do fluxo atual. O Note Pro usa USB para carregar. [Referência do protocolo do Note Pro](https://github.com/roopen219/plaude-archiver/blob/main/PLAUD_NOTE_PRO_PROTOCOL.md).
+
+Para áudios já disponíveis no computador, use **Importar de pasta local…**. O importador aceita MP3, WAV, Opus, M4A, Ogg, FLAC e AAC.
 
 ---
 

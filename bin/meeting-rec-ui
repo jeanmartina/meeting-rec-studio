@@ -660,7 +660,7 @@ class StudioWindow(StudioIntegrations, Gtk.ApplicationWindow):
                 self.plaud_watcher.refresh()
                 if self.selected:
                     self.render_summary(self.selected)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             self._error("Não foi possível salvar as preferências", str(exc))
         finally:
             dialog.destroy()

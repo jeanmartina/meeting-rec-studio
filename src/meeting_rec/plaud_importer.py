@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -16,6 +17,27 @@ import config_utils as cu
 from gdrive_sync import library_stem
 
 SUFFIXES = {".mp3", ".wav", ".opus", ".m4a", ".ogg", ".flac", ".aac"}
+BLE_TIP = ("Acorde o Plaud Note Pro (pressione o botão) e feche/desconecte o app no celular "
+           "para ele aparecer no Bluetooth.")
+
+
+def call_ble(command: str, *args: str, context: dict | None = None) -> dict:
+    worker = Path(__file__).resolve().with_name("plaud_ble_worker.py")
+    options = [str(cu.VENV_PYTHON), str(worker), command, *args]
+    if context is not None:
+        options.append("--context-stdin")
+    try:
+        proc = subprocess.run(options, capture_output=True, text=True, check=False,
+                              input=json.dumps(context) if context is not None else "",
+                              timeout=60 if command != "pull" else None)
+        result = json.loads(proc.stdout)
+        if isinstance(result, dict) and "status" in result:
+            return result
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("O serviço Bluetooth excedeu o tempo limite.") from exc
+    except ValueError:
+        pass
+    raise RuntimeError("O serviço Bluetooth não respondeu. Confira a instalação e o virtualenv.")
 
 
 @dataclass(frozen=True)
@@ -175,8 +197,20 @@ def transcribe_imports(paths: list[Path], directory: Path, summarize: bool | Non
     return errors
 
 
+def finish_ble_imports(result: dict, directory: Path, transcribe: bool, summarize: bool | None) -> dict:
+    from gdrive_sync import sync_if_enabled
+
+    paths = [Path(path) for path in result.get("paths", [])]
+    if transcribe and paths:
+        result.setdefault("errors", []).extend(transcribe_imports(paths, directory, summarize))
+    elif cu.load_config()["gdrive_sync_audio"]:
+        for path in paths:
+            sync_if_enabled(directory, path.stem)
+    return result
+
+
 USB_ONLY = ("Dispositivo Plaud detectado via USB sem pasta montada. "
-            "Selecione a pasta manualmente ou monte via MTP.")
+            "No Note Pro, use Bluetooth. Para outros gravadores, também é possível escolher uma pasta.")
 
 
 class VolumeWatcher:

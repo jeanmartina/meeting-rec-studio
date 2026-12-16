@@ -50,7 +50,8 @@ rm -f "${SHARE_DIR}/config_utils.py" \
       "${SHARE_DIR}/studio_library.py" "${SHARE_DIR}/studio_integrations.py" \
       "${SHARE_DIR}/ai_summarizer.py" "${SHARE_DIR}/pdf_exporter.py" \
       "${SHARE_DIR}/gdrive_sync.py" "${SHARE_DIR}/gdrive_worker.py" \
-      "${SHARE_DIR}/plaud_importer.py"
+      "${SHARE_DIR}/plaud_importer.py" "${SHARE_DIR}/plaud_ble_worker.py" \
+      "${SHARE_DIR}/plaud_ble_protocol.py"
 rm -f "${SHARE_DIR}/templates/"*.md
 
 if [[ "$PURGE_VENV" -eq 1 ]]; then

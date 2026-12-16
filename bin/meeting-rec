@@ -522,7 +522,7 @@ def cmd_summarize(args: argparse.Namespace) -> int:
     from ai_summarizer import summarize
     from gdrive_sync import sync_if_enabled
 
-    path = summarize(args.path, args.template, args.provider)
+    path = summarize(args.path, args.template, args.provider, model=args.model, effort=args.effort)
     print(path)
     sync_if_enabled(path.parent, path.name.removesuffix(".summary.md"))
     return 0
@@ -553,11 +553,17 @@ def cmd_drive(args: argparse.Namespace) -> int:
 
 
 def cmd_plaud(args: argparse.Namespace) -> int:
-    from plaud_importer import copy_recordings, scan
+    from plaud_importer import call_ble, copy_recordings, scan
 
+    ble = {}
+    if args.command == "plaud-scan":
+        try:
+            ble = call_ble("scan")
+        except (OSError, RuntimeError) as exc:
+            ble = {"status": "error", "message": str(exc)}
     usb, mounts, items = scan(args.path)
     if args.command == "plaud-scan":
-        print(json.dumps({"usb": usb, "mounts": [str(p) for p in mounts],
+        print(json.dumps({"ble": ble, "usb": usb, "mounts": [str(p) for p in mounts],
                           "recordings": [{"path": str(item.path), "size": item.size,
                                           "mtime_ns": item.mtime_ns} for item in items]}, ensure_ascii=False, indent=2))
         return 0
@@ -582,6 +588,28 @@ def cmd_plaud(args: argparse.Namespace) -> int:
     if errors:
         print("\n".join(errors), file=sys.stderr)
     return int(bool(errors))
+
+
+def cmd_plaud_ble(args: argparse.Namespace) -> int:
+    from plaud_importer import call_ble, finish_ble_imports
+
+    operation = args.command.removeprefix("plaud-ble-")
+    if operation == "scan":
+        result = call_ble("scan")
+    else:
+        cfg = cu.load_config()
+        address = args.address or cfg["plaud_ble_address"]
+        if not address:
+            raise ValueError("Informe o MAC com --address ou salve um Plaud nas Preferências.")
+        options = ["--address", address]
+        if operation == "pull":
+            directory = (args.output_dir or Path(cfg["output_dir"])).expanduser().resolve()
+            options += ["--output-dir", str(directory), "--ids", *map(str, args.ids)]
+        result = call_ble(operation, *options)
+        if operation == "pull" and result["status"] == "ok":
+            result = finish_ble_imports(result, directory, args.transcribe, args.summarize)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return int(result["status"] != "ok" or bool(result.get("errors")))
 
 
 def main() -> int:
@@ -627,6 +655,8 @@ def main() -> int:
     p_ai.add_argument("path", type=Path)
     p_ai.add_argument("--template")
     p_ai.add_argument("--provider", choices=["codex", "claude"])
+    p_ai.add_argument("--model")
+    p_ai.add_argument("--effort", choices=["", "low", "medium", "high", "xhigh"])
     p_ai.set_defaults(func=cmd_summarize)
 
     p_pdf = sub.add_parser("export-pdf", help="Exportar o resumo em PDF")
@@ -649,6 +679,19 @@ def main() -> int:
             selection.add_argument("--files", nargs="+")
             p_plaud.add_argument("--transcribe", action="store_true")
             p_plaud.add_argument("--summarize", action=argparse.BooleanOptionalAction, default=None)
+
+    for operation in ("scan", "inspect", "list", "pull"):
+        ble = sub.add_parser(f"plaud-ble-{operation}", help="Acessar localmente o Plaud por Bluetooth")
+        ble.set_defaults(func=cmd_plaud_ble)
+        if operation == "inspect":
+            ble.add_argument("address")
+        elif operation in {"list", "pull"}:
+            ble.add_argument("--address")
+        if operation == "pull":
+            ble.add_argument("--ids", nargs="+", required=True, type=int)
+            ble.add_argument("--output-dir", type=Path)
+            ble.add_argument("--transcribe", action="store_true")
+            ble.add_argument("--summarize", action=argparse.BooleanOptionalAction, default=None)
 
     p_daemon = sub.add_parser("_daemon")
     p_daemon.add_argument("--audio-path", required=True, type=Path)

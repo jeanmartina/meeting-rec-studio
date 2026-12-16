@@ -42,6 +42,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_summarize": True,
     "ai_provider": "codex",
     "ai_model": "",
+    "ai_effort": "",
     "default_meeting_template": "reuniao_executiva",
     "default_note_template": "nota_pessoal",
     "gdrive_enabled": False,
@@ -54,6 +55,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "plaud_auto_detect": True,
     "plaud_custom_path": "",
     "plaud_keywords": "plaud, nicebuild",
+    "plaud_ble_address": "",
 }
 
 

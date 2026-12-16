@@ -291,16 +291,61 @@ class StudioIntegrations:
         providers = [(key, name if ai.locate_cli(key) else f"{name} · CLI indisponível")
                      for key, name in ai.PROVIDERS.items()]
         provider = combo(providers, cfg["ai_provider"])
-        model = Gtk.Entry(text=cfg["ai_model"], placeholder_text="Padrão do CLI")
+        model = Gtk.ComboBoxText.new_with_entry()
+        entry = model.get_child()
+        entry.set_placeholder_text("Padrão do CLI")
+        entry.set_width_chars(20)
+        effort = combo((("default", "Padrão"), *((key, key) for key in ai.EFFORTS)), "default")
+        selected = provider.get_active_id()
+        initial_model, initial_effort = ai.normalize_model_and_effort(selected, cfg["ai_model"], cfg["ai_effort"])
+        effort.set_active_id(initial_effort or "default")
+        choices = {selected: initial_model}
+
+        def populate(control):
+            nonlocal selected
+            if control.get_active_id() != selected:
+                choices[selected] = entry.get_text()
+                selected = control.get_active_id()
+            model.remove_all()
+            model.append("default", "Padrão do CLI")
+            for slug in ai.available_models(selected):
+                model.append(slug, slug)
+            saved = choices.get(selected, "")
+            if saved:
+                model.set_active_id(saved)
+                entry.set_text(saved)
+            else:
+                entry.set_text("")
+
+        def settings():
+            model_text = entry.get_text().strip()
+            level = effort.get_active_id()
+            normalized, level = ai.normalize_model_and_effort(
+                selected, "" if model_text == "Padrão do CLI" else model_text, "" if level == "default" else level)
+            return {"auto_summarize": auto.get_active(), "ai_provider": selected, "ai_model": normalized,
+                    "ai_effort": level, "default_meeting_template": meeting.get_active_id(),
+                    "default_note_template": note.get_active_id()}
+
+        def authenticate(_widget):
+            try:
+                self._launch(*ai.login_command(selected))
+            except ValueError as exc:
+                self._error("CLI indisponível", str(exc))
+
+        provider.connect("changed", populate)
+        populate(provider)
+        controls = Gtk.Grid(column_spacing=10, row_spacing=5)
+        for column, (name, control) in enumerate((("Provedor", provider), ("Modelo", model), ("Esforço", effort))):
+            controls.attach(title(name), column, 0, 1, 1)
+            controls.attach(control, column, 1, 1, 1)
+        controls.attach(button("🔑 Autenticar CLI", authenticate), 3, 1, 1, 1)
         meeting = combo(ai.list_templates(), cfg["default_meeting_template"])
         note = combo(ai.list_templates(), cfg["default_note_template"])
-        add(box, auto, title("CLI autenticado"), provider, title("Modelo"), model,
+        add(box, auto, controls,
             title("Template padrão de reunião"), meeting, title("Template padrão de Nota Rápida"), note)
         add(box, title("O CLI usa sua sessão autenticada. O provedor selecionado recebe o texto da reunião."))
         add(box, button("Editar templates…", lambda _: self.template_editor(meeting, note)))
-        return lambda: {"auto_summarize": auto.get_active(), "ai_provider": provider.get_active_id(),
-                        "ai_model": model.get_text().strip(), "default_meeting_template": meeting.get_active_id(),
-                        "default_note_template": note.get_active_id()}
+        return settings
 
     def template_editor(self, *defaults):
         dialog, box = self._dialog("Templates de resumo", "Fechar")
@@ -532,13 +577,27 @@ class StudioIntegrations:
             self._refresh_status()
 
     def plaud_preferences(self, notebook, cfg):
-        box = page(notebook, "Plaud USB")
-        auto = Gtk.CheckButton(label="Detectar dispositivos Plaud automaticamente", active=cfg["plaud_auto_detect"])
+        box = page(notebook, "Plaud")
+        tip = title(plaud.BLE_TIP)
+        tip.set_max_width_chars(75)
+        address = title("")
+
+        def refresh_address():
+            saved = cu.load_config()["plaud_ble_address"]
+            address.set_text(f"Aparelho padrão · {saved}" if saved else "Selecione um aparelho Bluetooth.")
+
+        def open_ble(_widget):
+            self.open_plaud(scan_now=True)
+            refresh_address()
+
+        refresh_address()
+        add(box, title("Bluetooth LE (Plaud Note Pro — direto do aparelho)"), tip, address,
+            button("🔍 Buscar Plaud Note Pro (Bluetooth)", open_ble), Gtk.Separator(),
+            title("Importar de pasta local"))
+        auto = Gtk.CheckButton(label="Detectar pastas Plaud automaticamente", active=cfg["plaud_auto_detect"])
         custom = Gtk.Entry(text=cfg["plaud_custom_path"], placeholder_text="Pasta personalizada (opcional)")
         words = Gtk.Entry(text=cfg["plaud_keywords"])
         add(box, auto, title("Pasta personalizada"), custom, title("Palavras para identificar o dispositivo"), words,
-            button("🔍 Procurar Plaud agora", lambda _: self.open_plaud(path=Path(custom.get_text().strip())
-                                                                      if custom.get_text().strip() else None)),
             button("📥 Importar áudios de pasta…", self.choose_plaud_folder))
         return lambda: {"plaud_auto_detect": auto.get_active(), "plaud_custom_path": custom.get_text().strip(),
                         "plaud_keywords": words.get_text().strip()}
@@ -560,9 +619,9 @@ class StudioIntegrations:
         path = chooser.get_filename() if chooser.run() == Gtk.ResponseType.OK else None
         chooser.destroy()
         if path:
-            self.open_plaud(path=Path(path))
+            self.scan_plaud_folder(Path(path))
 
-    def open_plaud(self, _widget=None, *, path=None):
+    def scan_plaud_folder(self, path=None):
         self.plaud_button.set_sensitive(False)
         mounts = [(mount.get_name(), Path(local)) for mount in self.plaud_watcher.monitor.get_mounts()
                   if (local := mount.get_root().get_path())]
@@ -585,6 +644,227 @@ class StudioIntegrations:
                     self.choose_plaud_folder()
 
         self.background(lambda: plaud.scan(path, gio_mounts=mounts), done)
+
+    def choose_plaud_key(self, parent, serial=""):
+        dialog, box = self._dialog("Importar credenciais locais", "Continuar")
+        dialog.set_transient_for(parent)
+        kind = combo((("json", "Arquivo JSON do vínculo"), ("dir", "Diretório de chaves RSA")), "json")
+        sn = Gtk.Entry(text=serial, placeholder_text="Número de série")
+        token = Gtk.Entry(visibility=False, placeholder_text="bindingToken do vínculo existente")
+        fields = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        add(fields, sn, token)
+        add(box, title("Use as credenciais de um vínculo existente do seu Plaud."), kind, fields)
+        kind.connect("changed", lambda control: fields.set_visible(control.get_active_id() == "dir"))
+        dialog.show_all()
+        fields.hide()
+        accepted = dialog.run() == Gtk.ResponseType.OK
+        directory = kind.get_active_id() == "dir"
+        context = {"serial": sn.get_text().strip(), "token": token.get_text().strip()} if directory else None
+        dialog.destroy()
+        if not accepted:
+            return None, None
+        if context and not all(context.values()):
+            self._error("Credenciais do Plaud", "Informe o número de série e o token do vínculo.")
+            return None, None
+        chooser = Gtk.FileChooserDialog(title="Credenciais do Plaud", transient_for=parent,
+                                        action=(Gtk.FileChooserAction.SELECT_FOLDER if directory
+                                                else Gtk.FileChooserAction.OPEN))
+        chooser.add_buttons("Cancelar", Gtk.ResponseType.CANCEL, "Importar", Gtk.ResponseType.OK)
+        path = chooser.get_filename() if chooser.run() == Gtk.ResponseType.OK else None
+        chooser.destroy()
+        return path, context
+
+    def open_plaud(self, _widget=None, *, scan_now=False):
+        dialog, box = self._dialog("Importar do Plaud", "Fechar")
+        dialog.set_default_size(710, 530)
+        dialog.add_button("Importar de pasta local…", Gtk.ResponseType.APPLY)
+        heading = title("Bluetooth LE (Plaud Note Pro — direto do aparelho)")
+        tip = title(plaud.BLE_TIP)
+        tip.set_max_width_chars(75)
+        cfg = cu.load_config()
+        saved = cfg["plaud_ble_address"]
+        devices = Gtk.ComboBoxText()
+        devices.set_hexpand(True)
+        status = title("")
+        status.set_selectable(True)
+        details = Gtk.Expander(label="Serviços e características GATT")
+        gatt = Gtk.Label(xalign=0, selectable=True)
+        scroll_gatt = Gtk.ScrolledWindow(min_content_height=100)
+        scroll_gatt.add(gatt)
+        details.add(scroll_gatt)
+        details.set_sensitive(False)
+        listing = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin=6)
+        scroll = Gtk.ScrolledWindow(min_content_height=100)
+        scroll.add(listing)
+        transcribe = Gtk.CheckButton(label="Transcrever automaticamente", active=True)
+        summarize = Gtk.CheckButton(label="Gerar resumo após transcrever", active=cfg["auto_summarize"])
+        transcribe.connect("toggled", lambda widget: summarize.set_sensitive(widget.get_active()))
+        actions = Gtk.Box(spacing=6)
+        checks = []
+        inspected = {}
+        advertised = {}
+        closed = busy = False
+        folder_mounts = self.plaud_result[1]
+        fallback = Gtk.ResponseType.APPLY
+
+        def enabled():
+            selected = bool(devices.get_active_id())
+            scan_button.set_sensitive(not busy)
+            devices.set_sensitive(not busy)
+            for control in (save, inspect, keys, list_button):
+                control.set_sensitive(selected and not busy)
+            pull.set_sensitive(not busy and any(check.get_active() for _, check in checks))
+
+        def clear_recordings():
+            for child in listing.get_children():
+                listing.remove(child)
+            checks.clear()
+
+        def selected_device(*_args):
+            clear_recordings()
+            details.set_sensitive(False)
+            details.set_expanded(False)
+            inspected.clear()
+            enabled()
+
+        def perform(work, callback, message):
+            nonlocal busy
+            if busy:
+                return
+            busy = True
+            enabled()
+            status.set_text(message)
+
+            def finish(result, error):
+                nonlocal busy
+                if closed:
+                    return
+                busy = False
+                status.set_text(error or (result or {}).get("message", ""))
+                if not error and result["status"] == "ok":
+                    callback(result)
+                enabled()
+
+            self.background(work, finish)
+
+        def request(operation, callback, message, *extra, context=None):
+            address = devices.get_active_id()
+            if address:
+                perform(lambda: plaud.call_ble(operation, "--address", address, *extra, context=context),
+                        callback, message)
+
+        def scan(_widget=None):
+            def scanned(result):
+                preferred = devices.get_active_id() or saved
+                devices.remove_all()
+                seen = set()
+                advertised.clear()
+                for item in result["devices"]:
+                    seen.add(item["address"])
+                    advertised[item["address"]] = item
+                    protocol = f" · Protocolo {item['protocol']}" if "protocol" in item else ""
+                    devices.append(item["address"], f"{item['name']} · {item['address']} · {item['rssi']} dBm{protocol}")
+                if preferred and preferred not in seen:
+                    devices.append(preferred, f"{preferred} · salvo, fora do alcance")
+                if not preferred or not devices.set_active_id(preferred):
+                    devices.set_active(0)
+                count = len(seen)
+                status.set_text(f"{count} aparelho(s) encontrado(s)." if count else "Nenhum Plaud encontrado.")
+
+            perform(lambda: plaud.call_ble("scan"), scanned, "Buscando dispositivos Bluetooth…")
+
+        def default(_widget):
+            cu.update_config({"plaud_ble_address": devices.get_active_id()})
+            status.set_text("Aparelho padrão salvo.")
+
+        def inspect_device(_widget):
+            def show(result):
+                inspected.update(result)
+                battery = f"{result['battery']}%" if "battery" in result else "Indisponível"
+                summary = [f"Bateria · {battery}", "GATT Plaud disponível" if result["plaud_control"] else
+                           "Canais de leitura Plaud indisponíveis"]
+                summary.extend(str(result[field]) for field in ("model", "firmware", "serial") if result.get(field))
+                status.set_text(" · ".join(summary) + ("\n" + result["message"] if result.get("message") else ""))
+                gatt.set_text("\n".join(
+                    item["uuid"] + "\n" + "\n".join(
+                        f"    {field['uuid']}  ({', '.join(field['properties'])})"
+                        for field in item["characteristics"])
+                    for item in result["services"]))
+                details.set_sensitive(True)
+
+            request("inspect", show, "Conectando e consultando GATT…")
+
+        def import_keys(_widget):
+            device = advertised.get(devices.get_active_id(), {})
+            path, context = self.choose_plaud_key(dialog, inspected.get("serial") or device.get("serial", ""))
+            if path:
+                request("import-key", lambda _: status.set_text("Credenciais locais validadas e salvas."),
+                        "Validando credenciais…", "--path", path, context=context)
+
+        def list_recordings(_widget):
+            clear_recordings()
+
+            def render(result):
+                for recording in result["recordings"]:
+                    stamp = datetime.fromtimestamp(recording["id"]).strftime("%d/%m/%Y %H:%M")
+                    suffix = " · Importado" if recording["imported"] else ""
+                    check = Gtk.CheckButton(label=f"{stamp} · {GLib.format_size(recording['size'])}{suffix}")
+                    check.set_sensitive(not recording["imported"])
+                    check.connect("toggled", lambda _: enabled())
+                    checks.append((recording["id"], check))
+                    add(listing, check)
+                listing.show_all()
+                status.set_text(f"{len(checks)} gravação(ões) no aparelho.")
+
+            request("list", render, "Consultando as gravações no Plaud…")
+
+        def download(_widget):
+            address = devices.get_active_id()
+            ids = [str(key) for key, check in checks if check.get_active() and check.get_sensitive()]
+            directory = Path(cu.load_config()["output_dir"]).expanduser().resolve()
+            should_transcribe, should_summarize = transcribe.get_active(), summarize.get_active()
+
+            def work():
+                result = plaud.call_ble("pull", "--address", address, "--output-dir", str(directory), "--ids", *ids)
+                return plaud.finish_ble_imports(result, directory, should_transcribe, should_summarize)
+
+            def finished(result):
+                self._queue_scan()
+                clear_recordings()
+                message = (f"{len(result['paths'])} áudio(s) importado(s). "
+                           f"{result['skipped']} já importado(s).")
+                status.set_text("\n".join([message, *result.get("errors", [])]))
+
+            if ids:
+                perform(work, finished, "Importando gravações do Plaud…")
+
+        scan_button = button("🔍 Buscar Plaud Note Pro (Bluetooth)", scan)
+        save = button("Salvar como padrão", default)
+        inspect = button("Inspecionar GATT", inspect_device)
+        keys = button("Importar credenciais locais…", import_keys)
+        list_button = button("Listar gravações", list_recordings)
+        pull = button("Baixar selecionadas", download)
+        if saved:
+            devices.append(saved, f"{saved} · aparelho padrão")
+            devices.set_active(0)
+        devices.connect("changed", selected_device)
+        add(actions, save, inspect, keys, list_button)
+        add(box, heading, tip, scan_button, devices, actions, status, details)
+        box.pack_start(scroll, True, True, 0)
+        add(box, transcribe, summarize, pull)
+        if folder_mounts:
+            dialog.add_button("Pastas Plaud detectadas…", Gtk.ResponseType.YES)
+        enabled()
+        dialog.show_all()
+        if scan_now:
+            scan()
+        response = dialog.run()
+        closed = True
+        dialog.destroy()
+        if response == fallback:
+            self.choose_plaud_folder()
+        elif response == Gtk.ResponseType.YES:
+            self.scan_plaud_folder()
 
     def plaud_dialog(self, items):
         dialog, box = self._dialog("Importar áudios do Plaud", "Importar selecionados")

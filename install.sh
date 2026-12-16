@@ -173,7 +173,7 @@ install_file "${REPO_DIR}/src/meeting_rec/config_utils.py" "${SHARE_DIR}/config_
 install_file "${REPO_DIR}/src/meeting_rec/transcribe_worker.py" "${SHARE_DIR}/transcribe_worker.py" 0755
 install_file "${REPO_DIR}/src/meeting_rec/clipboard_helper.py" "${SHARE_DIR}/clipboard_helper.py" 0644
 install_file "${REPO_DIR}/src/meeting_rec/studio_library.py" "${SHARE_DIR}/studio_library.py" 0644
-for module in ai_summarizer pdf_exporter gdrive_sync gdrive_worker plaud_importer studio_integrations; do
+for module in ai_summarizer pdf_exporter gdrive_sync gdrive_worker plaud_importer plaud_ble_worker plaud_ble_protocol studio_integrations; do
   install_file "${REPO_DIR}/src/meeting_rec/${module}.py" "${SHARE_DIR}/${module}.py" 0644
 done
 mkdir -p "${SHARE_DIR}/templates"
@@ -190,7 +190,7 @@ if [[ "$SKIP_VENV" -eq 0 ]]; then
   elif [[ "$UPGRADE_VENV" -eq 1 ]]; then
     echo "==> Upgrading packages in ${VENV_DIR}..."
     "${VENV_DIR}/bin/pip" install --upgrade -r "${REPO_DIR}/requirements.txt"
-  elif ! "${VENV_DIR}/bin/python" -c "import faster_whisper, numpy, google_auth_oauthlib, googleapiclient, keyring, secretstorage, markdown_it, weasyprint" >/dev/null 2>&1; then
+  elif ! "${VENV_DIR}/bin/python" -c "import faster_whisper, numpy, google_auth_oauthlib, googleapiclient, keyring, secretstorage, markdown_it, weasyprint, bleak, cryptography" >/dev/null 2>&1; then
     echo "==> Installing missing packages into ${VENV_DIR}..."
     "${VENV_DIR}/bin/pip" install -r "${REPO_DIR}/requirements.txt"
   else

@@ -7,3 +7,5 @@ keyring>=25
 secretstorage>=3.3
 markdown-it-py>=3
 weasyprint>=62
+bleak>=0.22.0
+cryptography>=42.0.0
